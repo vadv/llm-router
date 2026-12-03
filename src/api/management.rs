@@ -418,6 +418,7 @@ pub async fn list_catalog(State(state): State<Arc<ApiState>>, headers: HeaderMap
                 "provider_id": m.provider_id,
                 "upstream_id": m.upstream_id,
                 "context_tokens": m.context_tokens,
+                "input_modalities": m.input_modalities,
                 "knowledge_key": keys.get(&crate::model::knowledge_identity(&exact))
                     .map(String::as_str).unwrap_or(&exact),
                 "observed_at_unix": m.observed_at_unix,
@@ -1379,16 +1380,19 @@ mod tests {
                     crate::storage::catalog::NewModel {
                         upstream_id: "z-ai/glm-5.3".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     },
                     crate::storage::catalog::NewModel {
                         upstream_id: "glm-5.3:free".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     },
                     crate::storage::catalog::NewModel {
                         upstream_id: "hy4".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     },
                 ],
@@ -1518,6 +1522,7 @@ mod tests {
                 vec![crate::storage::catalog::NewModel {
                     upstream_id: "glm-5.3".into(),
                     context_tokens: None,
+                    input_modalities: None,
                     observed_at_unix: 1,
                 }],
             )
@@ -1586,6 +1591,7 @@ mod tests {
                 vec![crate::storage::catalog::NewModel {
                     upstream_id: "glm-5.3".into(),
                     context_tokens: None,
+                    input_modalities: None,
                     observed_at_unix: 1,
                 }],
             )
@@ -1644,11 +1650,13 @@ mod tests {
                     crate::storage::catalog::NewModel {
                         upstream_id: "z-ai/glm-5.3".into(),
                         context_tokens: Some(200_000),
+                        input_modalities: None,
                         observed_at_unix: 1,
                     },
                     crate::storage::catalog::NewModel {
                         upstream_id: "glm-5.3:free".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     },
                 ],
@@ -1662,6 +1670,7 @@ mod tests {
                 vec![crate::storage::catalog::NewModel {
                     upstream_id: "k2".into(),
                     context_tokens: None,
+                    input_modalities: None,
                     observed_at_unix: 1,
                 }],
             )
@@ -1704,6 +1713,7 @@ mod tests {
         let listing = |upstream_id: &str| crate::storage::catalog::NewModel {
             upstream_id: upstream_id.into(),
             context_tokens: None,
+            input_modalities: None,
             observed_at_unix: 1,
         };
         {
@@ -1922,6 +1932,7 @@ mod tests {
                     vec![crate::storage::catalog::NewModel {
                         upstream_id: "m1".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     }],
                 )
@@ -1961,6 +1972,7 @@ mod tests {
                 .map(|id| crate::storage::catalog::NewModel {
                     upstream_id: (*id).into(),
                     context_tokens: None,
+                    input_modalities: None,
                     observed_at_unix: 1,
                 })
                 .collect()

@@ -316,6 +316,7 @@ fn parse_catalog(value: &Value) -> Result<Vec<DiscoveredModel>, String> {
         discovered.push(DiscoveredModel {
             upstream_id: id.to_owned(),
             context_tokens: Some(context),
+            input_modalities: None,
         });
     }
     Ok(discovered)

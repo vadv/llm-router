@@ -193,6 +193,8 @@ export type CatalogEntry = { provider_id: string; upstream_id: string };
 /// different providers and :free aliases of one model share it.
 export type LiveCatalogModel = CatalogEntry & {
   context_tokens: number | null;
+  /// As the provider itself reports it in its catalog; null/absent = silent.
+  input_modalities?: string[] | null;
   knowledge_key: string;
   observed_at_unix?: number;
 };

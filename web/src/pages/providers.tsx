@@ -500,6 +500,12 @@ function ProviderInventory({
                       <strong>{contextWindow(context.tokens)} tokens</strong>
                     </>
                   )}
+                  {row.input_modalities && row.input_modalities.length > 0 && (
+                    <>
+                      <small>Input · provider report</small>
+                      <strong>{row.input_modalities.join(", ")}</strong>
+                    </>
+                  )}
                 </div>
               </li>
               );

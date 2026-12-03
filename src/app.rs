@@ -281,6 +281,7 @@ mod tests {
                     .map(|(_, m)| NewModel {
                         upstream_id: (*m).into(),
                         context_tokens: Some(128_000),
+                        input_modalities: None,
                         observed_at_unix: 1,
                     })
                     .collect();

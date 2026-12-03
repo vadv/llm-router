@@ -324,11 +324,13 @@ mod tests {
             NewModel {
                 upstream_id: "big".into(),
                 context_tokens: Some(200_000),
+                input_modalities: None,
                 observed_at_unix: 1,
             },
             NewModel {
                 upstream_id: "small".into(),
                 context_tokens: Some(8_000),
+                input_modalities: None,
                 observed_at_unix: 1,
             },
         ]);

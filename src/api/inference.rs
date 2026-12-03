@@ -790,11 +790,13 @@ mod tests {
                     crate::storage::catalog::NewModel {
                         upstream_id: "m-a".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     },
                     crate::storage::catalog::NewModel {
                         upstream_id: "m-b".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     },
                 ],

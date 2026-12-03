@@ -478,6 +478,7 @@ mod tests {
         let listing = |upstream_id: &str| NewModel {
             upstream_id: upstream_id.into(),
             context_tokens: None,
+            input_modalities: None,
             observed_at_unix: 1,
         };
         {
@@ -579,6 +580,7 @@ mod tests {
                 vec![NewModel {
                     upstream_id: "m1".into(),
                     context_tokens: None,
+                    input_modalities: None,
                     observed_at_unix: 1,
                 }],
             )
@@ -643,6 +645,7 @@ mod tests {
                     vec![NewModel {
                         upstream_id: "m1".into(),
                         context_tokens: None,
+                        input_modalities: None,
                         observed_at_unix: 1,
                     }],
                 )
@@ -703,6 +706,7 @@ mod tests {
         let listing = |upstream_id: &str| NewModel {
             upstream_id: upstream_id.into(),
             context_tokens: None,
+            input_modalities: None,
             observed_at_unix: 1,
         };
         {
@@ -804,11 +808,13 @@ mod tests {
                         NewModel {
                             upstream_id: "qwen3.7-max".into(),
                             context_tokens: None,
+                            input_modalities: None,
                             observed_at_unix: 1,
                         },
                         NewModel {
                             upstream_id: "qwen-3.7-max".into(),
                             context_tokens: None,
+                            input_modalities: None,
                             observed_at_unix: 1,
                         },
                     ],
@@ -880,11 +886,13 @@ mod tests {
                         NewModel {
                             upstream_id: "qwen3.7-max".into(),
                             context_tokens: None,
+                            input_modalities: None,
                             observed_at_unix: 1,
                         },
                         NewModel {
                             upstream_id: "qwen-3.7-max".into(),
                             context_tokens: None,
+                            input_modalities: None,
                             observed_at_unix: 1,
                         },
                     ],

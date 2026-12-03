@@ -14,6 +14,8 @@ pub struct NewModel {
     pub upstream_id: String,
     /// Context window in tokens. None = unknown, never zero-by-default.
     pub context_tokens: Option<u64>,
+    /// Input modalities as the provider itself reported them. None = silent.
+    pub input_modalities: Option<Vec<String>>,
     pub observed_at_unix: i64,
 }
 
@@ -22,6 +24,7 @@ pub struct StoredModel {
     pub provider_id: String,
     pub upstream_id: String,
     pub context_tokens: Option<u64>,
+    pub input_modalities: Option<Vec<String>>,
     pub observed_at_unix: i64,
 }
 
@@ -37,12 +40,16 @@ impl ModelStore {
                  provider_id      TEXT NOT NULL,
                  upstream_id      TEXT NOT NULL,
                  context_tokens   INTEGER,
+                 input_modalities TEXT,
                  observed_at_unix INTEGER NOT NULL,
                  PRIMARY KEY (provider_id, upstream_id)
              ) WITHOUT ROWID",
             [],
         )
         .map_err(|e| StorageError(format!("create provider_models: {e}")))?;
+        // Pre-modality databases gain the column here; the error on a fresh
+        // schema is expected and ignored, same as the history store's ALTERs.
+        let _ = conn.execute("ALTER TABLE provider_models ADD COLUMN input_modalities TEXT", []);
         Ok(Self { conn })
     }
 
@@ -63,14 +70,19 @@ impl ModelStore {
         )
         .map_err(|e| StorageError(format!("delete old snapshot: {e}")))?;
         for m in &models {
+            let modalities = m
+                .input_modalities
+                .as_ref()
+                .map(|mods| serde_json::to_string(mods).unwrap_or_default());
             tx.execute(
                 "INSERT INTO provider_models
-                     (provider_id, upstream_id, context_tokens, observed_at_unix)
-                 VALUES (?1, ?2, ?3, ?4)",
+                     (provider_id, upstream_id, context_tokens, input_modalities, observed_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 rusqlite::params![
                     provider_id,
                     m.upstream_id,
                     m.context_tokens,
+                    modalities,
                     m.observed_at_unix
                 ],
             )
@@ -88,7 +100,7 @@ impl ModelStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT provider_id, upstream_id, context_tokens, observed_at_unix
+                "SELECT provider_id, upstream_id, context_tokens, input_modalities, observed_at_unix
                  FROM provider_models
                  WHERE provider_id = ?1 AND upstream_id = ?2",
             )
@@ -112,7 +124,7 @@ impl ModelStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT provider_id, upstream_id, context_tokens, observed_at_unix
+                "SELECT provider_id, upstream_id, context_tokens, input_modalities, observed_at_unix
                  FROM provider_models
                  WHERE provider_id = ?1
                  ORDER BY upstream_id",
@@ -135,7 +147,7 @@ impl ModelStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT provider_id, upstream_id, context_tokens, observed_at_unix
+                "SELECT provider_id, upstream_id, context_tokens, input_modalities, observed_at_unix
                  FROM provider_models
                  ORDER BY provider_id, upstream_id",
             )
@@ -156,7 +168,10 @@ fn stored_model_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredModel> {
         provider_id: r.get(0)?,
         upstream_id: r.get(1)?,
         context_tokens: r.get::<_, Option<i64>>(2)?.map(|v| v as u64),
-        observed_at_unix: r.get(3)?,
+        input_modalities: r
+            .get::<_, Option<String>>(3)?
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
+        observed_at_unix: r.get(4)?,
     })
 }
 
@@ -183,11 +198,40 @@ mod tests {
     fn store() -> ModelStore {
         ModelStore::new(Connection::open_in_memory().unwrap()).unwrap()
     }
+    #[test]
+    fn a_pre_modality_database_opens_and_reads() {
+        // Stand up the old schema (no input_modalities column), then let
+        // ModelStore::new migrate it and read a fresh snapshot back.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE provider_models (
+                 provider_id      TEXT NOT NULL,
+                 upstream_id      TEXT NOT NULL,
+                 context_tokens   INTEGER,
+                 observed_at_unix INTEGER NOT NULL,
+                 PRIMARY KEY (provider_id, upstream_id)
+             ) WITHOUT ROWID",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_models VALUES ('p', 'old-model', 1000, 5)",
+            [],
+        )
+        .unwrap();
+
+        let mut s = ModelStore::new(conn).unwrap();
+        assert_eq!(s.find("p", "old-model").unwrap().unwrap().input_modalities, None);
+        s.replace_snapshot("p", vec![model("vision-model", Some(8000))])
+            .unwrap();
+        assert!(s.find("p", "old-model").unwrap().is_none());
+    }
 
     fn model(id: &str, ctx: Option<u64>) -> NewModel {
         NewModel {
             upstream_id: id.into(),
             context_tokens: ctx,
+            input_modalities: None,
             observed_at_unix: 1000,
         }
     }
@@ -283,6 +327,7 @@ mod tests {
             vec![NewModel {
                 upstream_id: "Vendor/Model-1:free".into(),
                 context_tokens: Some(8_000),
+                input_modalities: None,
                 observed_at_unix: 123,
             }],
         )

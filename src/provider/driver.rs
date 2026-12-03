@@ -26,6 +26,9 @@ pub enum CatalogMode {
 pub struct DiscoveredModel {
     pub upstream_id: String,
     pub context_tokens: Option<u64>,
+    /// Input modalities as the provider itself reports them in its catalog
+    /// (no probing: absent = the provider is silent). None = unknown.
+    pub input_modalities: Option<Vec<String>>,
 }
 
 /// The client's inference request. The body is verbatim: the transport
@@ -136,6 +139,7 @@ mod tests {
                 Ok(vec![DiscoveredModel {
                     upstream_id: "Vendor/Model-1:free".into(),
                     context_tokens: Some(128_000),
+                    input_modalities: None,
                 }])
             })
         }

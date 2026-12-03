@@ -15,7 +15,9 @@ use crate::provider::driver::{
     BoxFuture, CatalogMode, DiscoveredModel, Driver, Indicator, InferenceRequest, LocalState,
     UpstreamResponse,
 };
-use crate::provider::drivers::openai::{AuthKind, ChatCompletionsTransport, TransportFailure};
+use crate::provider::drivers::openai::{
+    reported_input_modalities, AuthKind, ChatCompletionsTransport, TransportFailure,
+};
 use crate::routing::classify::{DriverError, FailureClass};
 
 /// Which engine protocol the connection speaks. Both are llama.cpp
@@ -225,6 +227,7 @@ fn parse_openai_style(value: &Value) -> Result<Vec<DiscoveredModel>, String> {
             Ok(DiscoveredModel {
                 upstream_id,
                 context_tokens,
+                input_modalities: reported_input_modalities(entry),
             })
         })
         .collect()
@@ -249,6 +252,7 @@ fn parse_llamacpp_models(value: &Value) -> Result<Vec<DiscoveredModel>, String> 
             Ok(DiscoveredModel {
                 upstream_id,
                 context_tokens: None,
+                input_modalities: None,
             })
         })
         .collect()
@@ -360,13 +364,22 @@ mod tests {
     }
 
     #[test]
-    fn strata_catalog_parses_meta_n_ctx() {
+    fn strata_catalog_parses_context_and_modalities() {
         let value = json!({"object": "list", "data": [
-            {"id": "swift-1.5-iq3_s", "meta": {"n_ctx": 131072}}
+            {"id": "swift-1.5-iq3_s", "meta": {"n_ctx": 131072},
+             "architecture": {"input_modalities": ["text", "image"]}}
         ]});
         let models = parse_openai_style(&value).unwrap();
         assert_eq!(models[0].upstream_id, "swift-1.5-iq3_s");
         assert_eq!(models[0].context_tokens, Some(131072));
+        assert_eq!(
+            models[0].input_modalities,
+            Some(vec!["text".to_owned(), "image".to_owned()])
+        );
+
+        // A silent provider stays unknown, never an assumed text-only list.
+        let bare = parse_openai_style(&json!({"data": [{"id": "bare"}]})).unwrap();
+        assert_eq!(bare[0].input_modalities, None);
     }
 
     #[tokio::test]

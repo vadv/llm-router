@@ -644,7 +644,8 @@ mod tests {
             .and(path("/models"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "data": [
-                    {"id": "openai/gpt-4o", "context_length": 128000},
+                    {"id": "openai/gpt-4o", "context_length": 128000,
+                     "architecture": {"input_modalities": ["text", "image"]}},
                     {"id": "deepseek/deepseek-r1:free", "context_length": 163840}
                 ]
             })))
@@ -654,11 +655,18 @@ mod tests {
         let driver = driver(&server);
         let models = driver.fetch_catalog().await.unwrap();
         assert_eq!(models.len(), 2);
+        // OpenRouter reports modalities in `architecture.input_modalities`;
+        // a model without the block stays unknown.
+        assert_eq!(
+            models[0].input_modalities,
+            Some(vec!["text".to_owned(), "image".to_owned()])
+        );
         assert_eq!(
             models[1],
             DiscoveredModel {
                 upstream_id: "deepseek/deepseek-r1:free".into(),
-                context_tokens: Some(163_840)
+                context_tokens: Some(163_840),
+                input_modalities: None,
             }
         );
         let free = driver.free_models.lock().unwrap().clone();

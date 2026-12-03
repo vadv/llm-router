@@ -328,9 +328,39 @@ pub fn parse_openai_models(value: &Value) -> Result<Vec<DiscoveredModel>, String
             Ok(DiscoveredModel {
                 upstream_id,
                 context_tokens,
+                input_modalities: reported_input_modalities(entry),
             })
         })
         .collect()
+}
+/// Input modalities as the provider reports them in a catalog entry.
+/// The shapes observed live: `architecture.input_modalities` (OpenRouter,
+/// Tokenator, Strata), `input_modalities` (DeepSeek), `modalities.input`
+/// (Kimi, OpenCode), and the flags `supports_vision` / `supports_image_in`
+/// / `supports_image_input`. A false flag is a report too: text-only.
+/// None = the provider says nothing about modalities, which is not "text
+/// only": it is unknown.
+pub fn reported_input_modalities(entry: &Value) -> Option<Vec<String>> {
+    let list = |v: Option<&Value>| -> Option<Vec<String>> {
+        v?.as_array()
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+    };
+    list(entry.get("input_modalities"))
+        .or_else(|| entry.get("architecture").and_then(|a| list(a.get("input_modalities"))))
+        .or_else(|| entry.get("modalities").and_then(|m| list(m.get("input"))))
+        .or_else(|| {
+            ["supports_vision", "supports_image_in", "supports_image_input"]
+                .iter()
+                .find_map(|key| entry.get(*key).and_then(Value::as_bool))
+                .map(|vision| {
+                    let mut mods = vec!["text".to_owned()];
+                    if vision {
+                        mods.push("image".to_owned());
+                    }
+                    mods
+                })
+        })
+        .filter(|mods| !mods.is_empty())
 }
 
 /// Read at most `limit` bytes of the response body: an upstream error body
@@ -374,6 +404,42 @@ mod tests {
 
     fn transport(server: &MockServer) -> ChatCompletionsTransport {
         ChatCompletionsTransport::new(&server.uri(), Some("test-key"), timeouts())
+    }
+    #[test]
+    fn modalities_cover_the_shapes_providers_actually_send() {
+        // Each shape was read live off a configured provider's /v1/models.
+        let cases = [
+            // DeepSeek: a top-level list.
+            json!({"id": "a", "input_modalities": ["text", "image"]}),
+            // OpenRouter, Tokenator, Strata: under `architecture`.
+            json!({"id": "b", "architecture": {"input_modalities": ["text", "image"]}}),
+            // Kimi, OpenCode: nested under `modalities.input`.
+            json!({"id": "c", "modalities": {"input": ["text", "image", "video"]}}),
+            // A lone vision flag still reports: text + image.
+            json!({"id": "d", "supports_vision": true}),
+            // A false flag reports text-only, not silence.
+            json!({"id": "e", "supports_image_in": false}),
+        ];
+        let expected: [Vec<&str>; 5] = [
+            vec!["text", "image"],
+            vec!["text", "image"],
+            vec!["text", "image", "video"],
+            vec!["text", "image"],
+            vec!["text"],
+        ];
+        for (case, want) in cases.iter().zip(expected) {
+            assert_eq!(
+                reported_input_modalities(case),
+                Some(want.iter().map(|s| s.to_string()).collect::<Vec<_>>()),
+                "entry {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_silent_entry_is_unknown_not_text_only() {
+        assert_eq!(reported_input_modalities(&json!({"id": "x", "owned_by": "p"})), None);
+        assert_eq!(reported_input_modalities(&json!({"id": "x", "input_modalities": []})), None);
     }
 
     fn request(stream: bool) -> InferenceRequest {

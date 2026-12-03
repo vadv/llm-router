@@ -44,6 +44,7 @@ pub fn seed_static_catalog(
         .map(|m| NewModel {
             upstream_id: m.upstream_id.clone(),
             context_tokens: m.context_tokens,
+            input_modalities: None,
             observed_at_unix,
         })
         .collect();
@@ -93,6 +94,7 @@ pub async fn refresh_catalogs(state: &ApiState) {
                         .map(|m| NewModel {
                             upstream_id: m.upstream_id,
                             context_tokens: m.context_tokens,
+                            input_modalities: m.input_modalities,
                             observed_at_unix,
                         })
                         .collect(),
