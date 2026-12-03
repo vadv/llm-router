@@ -93,6 +93,21 @@ export function eventStory(event: EventRecord) {
           .map((k) => `${k}: ${count(k)}`)
           .join(" · ") || "Scheduled retention cleanup ran.";
       break;
+    case "stale_provider_pruned": {
+      title = "Catalog of a removed provider was dropped";
+      const ids = Array.isArray(d.provider_ids)
+        ? d.provider_ids.filter((id): id is string => typeof id === "string")
+        : [];
+      const models = count("models");
+      note =
+        [
+          ids.join(", "),
+          models ? `${models} model${models === 1 ? "" : "s"}` : undefined,
+        ]
+          .filter(Boolean)
+          .join(" · ") || "Scheduled cleanup ran.";
+      break;
+    }
     default:
       title = `Router event: ${event.kind.replaceAll("_", " ")}`;
       note = "No description is defined for this event type.";

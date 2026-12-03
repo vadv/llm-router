@@ -29,6 +29,7 @@ pub mod event_kind {
     pub const KNOWLEDGE_RESEARCH_STARTED: &str = "knowledge_research_started";
     pub const KNOWLEDGE_RESEARCH_FINISHED: &str = "knowledge_research_finished";
     pub const RETENTION_PURGED: &str = "retention_purged";
+    pub const STALE_PROVIDER_PRUNED: &str = "stale_provider_pruned";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

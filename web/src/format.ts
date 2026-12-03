@@ -15,6 +15,7 @@ export const EVENT_KIND_COLOR: Record<string, string> = {
   knowledge_card: "teal",
   knowledge_error: "red",
   retention_purged: "gray",
+  stale_provider_pruned: "gray",
 };
 
 export function ago(unixSeconds: number | null | undefined, now: number): string {

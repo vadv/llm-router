@@ -135,6 +135,7 @@ pub fn spawn(state: Arc<ApiState>, interval: Duration, retention: Duration) {
             refresh_observations(&state).await;
             ban_sweep.tick(&state);
             purge_retention(&state, retention);
+            prune_stale_providers(&state);
             tick.tick().await;
         }
     });
@@ -226,6 +227,48 @@ impl BanSweep {
             );
         }
         *seen = expired;
+    }
+}
+
+/// How long a provider may be absent from the config before its catalog
+/// snapshot is dropped. Generous on purpose: re-adding a provider within the
+/// window finds its models still there, and a snapshot is cheap to refetch.
+const STALE_PROVIDER_AGE: Duration = Duration::from_secs(30 * 86_400);
+
+/// Drop the catalog rows of providers that are no longer configured and have
+/// not been refreshed for `STALE_PROVIDER_AGE`. A removed provider freezes its
+/// `observed_at_unix`, so without this its models stay listed forever — and
+/// `research::targets` reads the whole catalog, so they would keep being
+/// researched at real cost. A configured provider is never pruned, however
+/// long it has been unreachable: its last snapshot stays in force.
+/// Runs every tick; normally it deletes nothing.
+fn prune_stale_providers(state: &ApiState) {
+    let keep: Vec<String> = state
+        .providers
+        .connections()
+        .iter()
+        .map(|(id, _)| id.as_str().to_owned())
+        .collect();
+    let cutoff = now_unix() - STALE_PROVIDER_AGE.as_secs() as i64;
+    let pruned = match state.models.lock() {
+        Ok(models) => models.prune_absent_providers(&keep, cutoff),
+        Err(_) => return,
+    };
+    match pruned {
+        Ok(pruned) if !pruned.is_empty() => {
+            let total: usize = pruned.iter().map(|(_, n)| n).sum();
+            emit(
+                state,
+                event_kind::STALE_PROVIDER_PRUNED,
+                None,
+                &json!({
+                    "provider_ids": pruned.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+                    "models": total,
+                }),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("[retention] {e}"),
     }
 }
 
@@ -608,6 +651,47 @@ mod tests {
             serde_json::from_str(events[0].detail.as_deref().unwrap()).unwrap();
         assert_eq!(detail["requests"], 1);
         assert_eq!(detail["events"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_provider_gone_from_the_config_is_pruned_after_a_month() {
+        let server = wiremock::MockServer::start().await;
+        let st = state_with_zai(&server).await;
+        let stale = now_unix() - (31 * 86_400);
+        let row = |id: &str| NewModel {
+            upstream_id: id.into(),
+            context_tokens: None,
+            input_modalities: None,
+            observed_at_unix: stale,
+        };
+        {
+            let mut models = st.models.lock().unwrap();
+            // Both snapshots are equally old; only one provider is configured.
+            models.replace_snapshot("gone", vec![row("swift")]).unwrap();
+            models
+                .replace_snapshot("main", vec![row("glm-5.3")])
+                .unwrap();
+        }
+
+        prune_stale_providers(&st);
+
+        let events = st.events.list(10).unwrap();
+        let kinds: Vec<&str> = events.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["stale_provider_pruned"]);
+        let detail: serde_json::Value =
+            serde_json::from_str(events[0].detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail["provider_ids"], json!(["gone"]));
+        assert_eq!(detail["models"], 1);
+        {
+            let models = st.models.lock().unwrap();
+            assert!(models.find("gone", "swift").unwrap().is_none());
+            // A configured provider keeps its snapshot however stale it is.
+            assert!(models.find("main", "glm-5.3").unwrap().is_some());
+        }
+
+        // Nothing left to prune: the pass stays silent.
+        prune_stale_providers(&st);
+        assert_eq!(st.events.list(10).unwrap().len(), 1);
     }
 
     #[tokio::test]

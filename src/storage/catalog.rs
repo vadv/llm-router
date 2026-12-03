@@ -170,6 +170,59 @@ impl ModelStore {
         }
         Ok(out)
     }
+
+    /// Delete the snapshots of providers that are not in `keep` and have not
+    /// been refreshed since `older_than_unix`: a provider removed from the
+    /// config freezes its `observed_at_unix`, so its rows would otherwise list
+    /// models nobody serves and feed them to the knowledge researcher.
+    /// Returns one (provider, rows deleted) pair per pruned provider.
+    ///
+    /// A configured provider is never pruned however long it has been
+    /// unreachable — its last snapshot stays in force. An empty `keep` list
+    /// prunes nothing: an empty registry is a startup anomaly, not a licence
+    /// to delete the catalog.
+    pub fn prune_absent_providers(
+        &self,
+        keep: &[String],
+        older_than_unix: i64,
+    ) -> Result<Vec<(String, usize)>, StorageError> {
+        if keep.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Scoped so the SELECT statement is dropped before the DELETEs run.
+        let stale: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT provider_id FROM provider_models
+                     WHERE observed_at_unix < ?1",
+                )
+                .map_err(|e| StorageError(format!("prepare stale providers: {e}")))?;
+            let rows = stmt
+                .query_map([older_than_unix], |r| r.get::<_, String>(0))
+                .map_err(|e| StorageError(format!("list stale providers: {e}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let id = row.map_err(|e| StorageError(format!("read stale provider: {e}")))?;
+                if !keep.contains(&id) {
+                    out.push(id);
+                }
+            }
+            out
+        };
+        let mut pruned = Vec::new();
+        for provider_id in stale {
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM provider_models WHERE provider_id = ?1",
+                    [&provider_id],
+                )
+                .map_err(|e| StorageError(format!("prune provider '{provider_id}': {e}")))?;
+            pruned.push((provider_id, deleted));
+        }
+        Ok(pruned)
+    }
 }
 
 fn stored_model_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredModel> {
@@ -330,6 +383,47 @@ mod tests {
             s.find("p1", "m").unwrap().unwrap(),
             s.find("p2", "m").unwrap().unwrap()
         );
+    }
+
+    #[test]
+    fn prune_removes_only_absent_providers_older_than_the_cutoff() {
+        let mut s = store();
+        let observed = |id: &str, at: i64| NewModel {
+            upstream_id: id.into(),
+            context_tokens: None,
+            input_modalities: None,
+            observed_at_unix: at,
+        };
+        // A provider dropped from the config long ago, one dropped recently,
+        // and a configured provider whose engine has been down for ages.
+        s.replace_snapshot("gone", vec![observed("m", 100)])
+            .unwrap();
+        s.replace_snapshot("recent", vec![observed("m", 2_000)])
+            .unwrap();
+        s.replace_snapshot("offline-but-configured", vec![observed("m", 100)])
+            .unwrap();
+
+        let keep = vec!["offline-but-configured".to_owned(), "recent".to_owned()];
+        let pruned = s.prune_absent_providers(&keep, 1_000).unwrap();
+
+        assert_eq!(pruned, vec![("gone".to_owned(), 1)]);
+        assert!(s.find("gone", "m").unwrap().is_none());
+        // A configured provider keeps its snapshot however stale it is, and a
+        // removed provider inside the window is left for a later pass.
+        assert!(s.find("offline-but-configured", "m").unwrap().is_some());
+        assert!(s.find("recent", "m").unwrap().is_some());
+    }
+
+    #[test]
+    fn prune_with_an_empty_keep_list_deletes_nothing() {
+        let mut s = store();
+        s.replace_snapshot("p", vec![model("m", None)]).unwrap();
+        assert!(
+            s.prune_absent_providers(&[], 9_999_999_999)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(s.find("p", "m").unwrap().is_some());
     }
 
     #[test]
