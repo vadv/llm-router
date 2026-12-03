@@ -47,9 +47,18 @@ impl ModelStore {
             [],
         )
         .map_err(|e| StorageError(format!("create provider_models: {e}")))?;
-        // Pre-modality databases gain the column here; the error on a fresh
-        // schema is expected and ignored, same as the history store's ALTERs.
-        let _ = conn.execute("ALTER TABLE provider_models ADD COLUMN input_modalities TEXT", []);
+        // Pre-modality databases gain the column here. Only "the column is
+        // already there" (fresh schema) is an expected failure: a locked or
+        // otherwise broken migration must surface now, not as "no such
+        // column" on every later read.
+        match conn.execute(
+            "ALTER TABLE provider_models ADD COLUMN input_modalities TEXT",
+            [],
+        ) {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(StorageError(format!("migrate provider_models: {e}"))),
+        }
         Ok(Self { conn })
     }
 
@@ -221,7 +230,10 @@ mod tests {
         .unwrap();
 
         let mut s = ModelStore::new(conn).unwrap();
-        assert_eq!(s.find("p", "old-model").unwrap().unwrap().input_modalities, None);
+        assert_eq!(
+            s.find("p", "old-model").unwrap().unwrap().input_modalities,
+            None
+        );
         s.replace_snapshot("p", vec![model("vision-model", Some(8000))])
             .unwrap();
         assert!(s.find("p", "old-model").unwrap().is_none());
@@ -259,6 +271,38 @@ mod tests {
             None
         );
         assert_eq!(s.list("p").unwrap().len(), 2);
+    }
+    #[test]
+    fn modalities_round_trip_through_json() {
+        let mut s = store();
+        s.replace_snapshot(
+            "p",
+            vec![NewModel {
+                upstream_id: "vision-модель".into(),
+                context_tokens: Some(8000),
+                input_modalities: Some(vec!["text".into(), "image".into(), "видео".into()]),
+                observed_at_unix: 1,
+            }],
+        )
+        .unwrap();
+        let found = s.find("p", "vision-модель").unwrap().unwrap();
+        assert_eq!(
+            found.input_modalities,
+            Some(vec![
+                "text".to_owned(),
+                "image".to_owned(),
+                "видео".to_owned()
+            ])
+        );
+        // list_all reads the same column back.
+        assert_eq!(
+            s.list_all().unwrap()[0].input_modalities,
+            Some(vec![
+                "text".to_owned(),
+                "image".to_owned(),
+                "видео".to_owned()
+            ])
+        );
     }
 
     #[test]

@@ -343,24 +343,40 @@ pub fn parse_openai_models(value: &Value) -> Result<Vec<DiscoveredModel>, String
 pub fn reported_input_modalities(entry: &Value) -> Option<Vec<String>> {
     let list = |v: Option<&Value>| -> Option<Vec<String>> {
         v?.as_array()
-            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            // An empty list (or one of non-string items) is no report: it must
+            // not suppress a lower-priority shape that does report.
+            .filter(|mods: &Vec<String>| !mods.is_empty())
     };
     list(entry.get("input_modalities"))
-        .or_else(|| entry.get("architecture").and_then(|a| list(a.get("input_modalities"))))
+        .or_else(|| {
+            entry
+                .get("architecture")
+                .and_then(|a| list(a.get("input_modalities")))
+        })
         .or_else(|| entry.get("modalities").and_then(|m| list(m.get("input"))))
         .or_else(|| {
-            ["supports_vision", "supports_image_in", "supports_image_input"]
-                .iter()
-                .find_map(|key| entry.get(*key).and_then(Value::as_bool))
-                .map(|vision| {
-                    let mut mods = vec!["text".to_owned()];
-                    if vision {
-                        mods.push("image".to_owned());
-                    }
-                    mods
-                })
+            [
+                "supports_vision",
+                "supports_image_in",
+                "supports_image_input",
+            ]
+            .iter()
+            .find_map(|key| entry.get(*key).and_then(Value::as_bool))
+            .map(|vision| {
+                let mut mods = vec!["text".to_owned()];
+                if vision {
+                    mods.push("image".to_owned());
+                }
+                mods
+            })
         })
-        .filter(|mods| !mods.is_empty())
 }
 
 /// Read at most `limit` bytes of the response body: an upstream error body
@@ -438,8 +454,55 @@ mod tests {
 
     #[test]
     fn a_silent_entry_is_unknown_not_text_only() {
-        assert_eq!(reported_input_modalities(&json!({"id": "x", "owned_by": "p"})), None);
-        assert_eq!(reported_input_modalities(&json!({"id": "x", "input_modalities": []})), None);
+        assert_eq!(
+            reported_input_modalities(&json!({"id": "x", "owned_by": "p"})),
+            None
+        );
+        assert_eq!(
+            reported_input_modalities(&json!({"id": "x", "input_modalities": []})),
+            None
+        );
+    }
+    #[test]
+    fn an_unreporting_list_falls_through_to_the_next_shape() {
+        // An empty or non-string list is not a report and must not suppress
+        // the lower-priority shapes, in precedence order.
+        assert_eq!(
+            reported_input_modalities(&json!({"input_modalities": [], "supports_vision": true})),
+            Some(vec!["text".to_owned(), "image".to_owned()])
+        );
+        assert_eq!(
+            reported_input_modalities(&json!({
+                "input_modalities": [],
+                "supports_image_in": false
+            })),
+            Some(vec!["text".to_owned()])
+        );
+        assert_eq!(
+            reported_input_modalities(&json!({
+                "input_modalities": [42],
+                "architecture": {"input_modalities": ["text", "image"]}
+            })),
+            Some(vec!["text".to_owned(), "image".to_owned()])
+        );
+        // A non-empty list wins over the flags.
+        assert_eq!(
+            reported_input_modalities(&json!({
+                "input_modalities": ["text", "video"],
+                "supports_vision": true
+            })),
+            Some(vec!["text".to_owned(), "video".to_owned()])
+        );
+        // present-but-null is silence, not an empty report.
+        assert_eq!(
+            reported_input_modalities(&json!({"input_modalities": null})),
+            None
+        );
+        // The third flag name is read too.
+        assert_eq!(
+            reported_input_modalities(&json!({"supports_image_input": true})),
+            Some(vec!["text".to_owned(), "image".to_owned()])
+        );
     }
 
     fn request(stream: bool) -> InferenceRequest {

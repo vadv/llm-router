@@ -16,7 +16,7 @@ use crate::provider::driver::{
     UpstreamResponse,
 };
 use crate::provider::drivers::openai::{
-    reported_input_modalities, AuthKind, ChatCompletionsTransport, TransportFailure,
+    AuthKind, ChatCompletionsTransport, TransportFailure, reported_input_modalities,
 };
 use crate::routing::classify::{DriverError, FailureClass};
 
