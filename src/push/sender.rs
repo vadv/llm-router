@@ -101,7 +101,19 @@ pub async fn send(
         .await;
     let response = match response {
         Ok(response) => response,
-        Err(e) => return SendOutcome::Error(format!("push transport: {e}")),
+        Err(e) => {
+            let chain = {
+                use std::error::Error as _;
+                let mut out = Vec::new();
+                let mut current = e.source().map(|s| s.to_string());
+                while let Some(text) = current {
+                    out.push(text);
+                    current = None;
+                }
+                out.join("; ")
+            };
+            return SendOutcome::Error(format!("push transport: {e}: {chain}"));
+        }
     };
     match response.status().as_u16() {
         200..=202 => SendOutcome::Accepted,
