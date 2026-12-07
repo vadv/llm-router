@@ -126,9 +126,12 @@ pub fn routes(state: Arc<ApiState>) -> axum::Router {
     axum::Router::new()
         .route("/health", get(health::health))
         .route("/v1/models", get(models::list_models))
+        // Axum's 2 MiB default rejected ~640k-token prompts with 413;
+        // 32 MiB covers a 1M-token window. Other routes keep the default.
         .route(
             "/v1/chat/completions",
-            axum::routing::post(inference::chat_completions),
+            axum::routing::post(inference::chat_completions)
+                .layer(axum::extract::DefaultBodyLimit::max(32 << 20)),
         )
         .route("/v1/chat/search", post(web::search))
         .route("/v1/chat/read-source", post(web::read_source))

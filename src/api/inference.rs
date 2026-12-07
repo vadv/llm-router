@@ -1021,6 +1021,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_body_over_the_old_2_mib_default_reaches_the_upstream() {
+        let server = wiremock::MockServer::start().await;
+        let st = upstream_state(&server.uri());
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(sse_ok())
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Axum's 2 MiB default rejected ~640k-token prompts with 413.
+        let big = "x".repeat((2 << 20) + (64 << 10));
+        let (status, body) = post(
+            &st,
+            json!({"model": "pool", "stream": true, "messages": [{"role": "user", "content": big}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+
+    #[tokio::test]
     async fn a_missing_bearer_key_is_401() {
         let base = serve(&state()).await;
         let response = reqwest::Client::new()
