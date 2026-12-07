@@ -92,7 +92,17 @@ pub async fn post_subscription(
             "endpoint must be an https URL of a known push service",
         );
     }
-    if let Err(e) = crate::push::ece::decode_subscription_keys(&body.keys.p256dh, &body.keys.auth) {
+    let decoded = crate::push::ece::decode_subscription_keys(&body.keys.p256dh, &body.keys.auth);
+    if let Ok((ref ua_public, ref auth)) = decoded
+        && (ua_public.len() != 65 || auth.len() != 16)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_keys",
+            "p256dh must be 65 bytes and auth 16 bytes after decoding",
+        );
+    }
+    if let Err(e) = decoded {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_keys",

@@ -116,6 +116,21 @@ pub async fn send(
                 .collect(),
         ),
         413 => SendOutcome::TooLarge,
+        401 | 403 => {
+            let excerpt = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>();
+            // Apple names the reason: BadJwtToken, VapidPkHashMismatch, …
+            if excerpt.is_empty() {
+                SendOutcome::Auth
+            } else {
+                SendOutcome::Error(format!("push auth rejected: {excerpt}"))
+            }
+        }
         429 | 503 => SendOutcome::RetryAfter(retry_after(&response)),
         other => SendOutcome::Error(format!("push service answered {other}")),
     }
