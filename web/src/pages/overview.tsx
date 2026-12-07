@@ -195,7 +195,7 @@ export function OverviewPage({ health }: { health: Resource<Health> }) {
         </Panel>
         <Panel
           title={<h2>Pool members</h2>}
-          description="Not on the ban list. Not an availability check."
+          description="Not banned, and still listed by its provider. Not an availability check."
           actions={<Drill href="#/pools">Pools</Drill>}
         >
           <SourceNote source={pools} name="pools" />
@@ -213,7 +213,11 @@ export function OverviewPage({ health }: { health: Resource<Health> }) {
                     <span>
                       <strong>{p.name}</strong>
                     </span>
-                    <small>{!p.total ? "Empty pool" : `${p.free} / ${p.total} unbanned`}</small>
+                    <small>
+                      {!p.total
+                        ? "Empty pool"
+                        : `${p.free} / ${p.total} usable${p.absent ? ` · ${p.absent} not in catalog` : ""}`}
+                    </small>
                     <IconChevronRight size={14} />
                   </a>
                 ))}

@@ -49,7 +49,8 @@ let pools: Pool[] = [
     members: [
       { provider_id: "zai", upstream_id: "glm-4.6" },
       { provider_id: "llamacpp", upstream_id: "qwen3-coder-30b" },
-      { provider_id: "deepseek", upstream_id: "deepseek-reasoner" },
+      // A model its provider dropped: kept in the pool, shown as absent.
+      { provider_id: "deepseek", upstream_id: "deepseek-reasoner", present: false },
     ],
   },
   { name: "cheap", members: [{ provider_id: "deepseek", upstream_id: "deepseek-chat" }] },
