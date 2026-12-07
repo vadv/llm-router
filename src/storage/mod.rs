@@ -12,6 +12,7 @@ pub mod history;
 pub mod knowledge;
 pub mod memory;
 pub mod pools;
+pub mod push;
 
 use std::path::Path;
 use std::time::Duration;
@@ -30,6 +31,7 @@ pub enum DbRole {
     Events,
     Knowledge,
     Memory,
+    Push,
 }
 
 impl DbRole {
@@ -41,6 +43,7 @@ impl DbRole {
             DbRole::Events => "events.sqlite",
             DbRole::Knowledge => "knowledge.sqlite",
             DbRole::Memory => "memory.sqlite",
+            DbRole::Push => "push.sqlite",
         }
     }
 }

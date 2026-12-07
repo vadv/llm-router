@@ -137,6 +137,7 @@ export const ROUTES = [
   "activity",
   "wiki",
   "chat",
+  "notifications",
 ] as const;
 export type Route = (typeof ROUTES)[number];
 

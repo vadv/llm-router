@@ -11,6 +11,7 @@ export const sections: Record<Route, string> = {
   activity: "Diagnostics",
   wiki: "Reference",
   chat: "Workspace",
+  notifications: "Workspace",
 };
 
 /// Tasks the command menu can do. A target that is not a `#/…` link names

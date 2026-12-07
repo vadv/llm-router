@@ -475,6 +475,36 @@ async function healthCall(): Promise<Health> {
   return body;
 }
 
+export type PushEvent = { id: string; severity: string; description: string };
+
+/// One registered browser. The endpoint and keys never leave the router.
+export type PushSubscription = {
+  id: string;
+  label: string;
+  events: string[];
+  enabled: boolean;
+  created_at: number;
+  /// Last time a push service accepted a message — not "delivered".
+  last_accepted_at: number | null;
+  last_error: string | null;
+  consecutive_failures: number;
+  key_alias: string;
+};
+
+export type PushInfo = {
+  vapid_public_key: string;
+  events: PushEvent[];
+  default_events: string[];
+  subscriptions: PushSubscription[];
+};
+
+export type PushNewSubscription = {
+  endpoint: string;
+  keys: { p256dh: string; auth: string };
+  label: string;
+  events: string[];
+};
+
 export type Api = {
   health: () => Promise<Health>;
   pools: () => Promise<Pool[]>;
@@ -501,6 +531,14 @@ export type Api = {
   researchStatus: () => Promise<ResearchStatus>;
   startResearch: (force: boolean) => Promise<ResearchStatus>;
   cancelResearch: () => Promise<ResearchStatus>;
+  push: () => Promise<PushInfo>;
+  pushSubscribe: (subscription: PushNewSubscription) => Promise<{ id: string }>;
+  pushUpdate: (
+    id: string,
+    patch: { enabled?: boolean; events?: string[] },
+  ) => Promise<{ id: string; updated: boolean }>;
+  pushDelete: (id: string) => Promise<void>;
+  pushTest: (id: string) => Promise<{ id: string; queued: boolean }>;
 };
 
 function usagePeriodParams(period: UsagePeriod): URLSearchParams {
@@ -641,6 +679,27 @@ const realApi: Api = {
     }),
   cancelResearch: () =>
     call<ResearchStatus>("/v1/management/models/knowledge/research", { method: "DELETE" }),
+
+  push: () => call<PushInfo>("/v1/management/push"),
+  pushSubscribe: (subscription: PushNewSubscription) =>
+    call<{ id: string }>("/v1/management/push/subscriptions", {
+      method: "POST",
+      body: JSON.stringify(subscription),
+    }),
+  pushUpdate: (id: string, patch: { enabled?: boolean; events?: string[] }) =>
+    call<{ id: string; updated: boolean }>(
+      `/v1/management/push/subscriptions/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(patch) },
+    ),
+  pushDelete: (id: string) =>
+    call<void>(`/v1/management/push/subscriptions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  pushTest: (id: string) =>
+    call<{ id: string; queued: boolean }>(
+      `/v1/management/push/test/${encodeURIComponent(id)}`,
+      { method: "POST" },
+    ),
 };
 
 /// Mock mode serves the same shapes from memory so the UI can be designed

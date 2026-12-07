@@ -8,6 +8,7 @@ pub mod identity;
 pub mod inference;
 pub mod memory;
 pub mod models;
+pub mod push;
 #[cfg(test)]
 pub mod tests_support;
 pub mod web;
@@ -74,6 +75,15 @@ pub struct ApiState {
     /// Backing services for the chat function tools: web search/read and
     /// the owner-scoped memory store.
     pub(crate) chat: ChatTools,
+    /// Push subscriptions and the alert state behind the notification
+    /// rules (plan: docs/push-notifications-plan.md).
+    pub(crate) push: Mutex<crate::storage::push::PushStore>,
+    /// The VAPID key pair every subscription is bound to.
+    pub(crate) push_keys: std::sync::Arc<crate::push::vapid::VapidKeys>,
+    /// The notification policy, read by the sender task and the push API.
+    pub(crate) notify_cfg: crate::config::NotificationsConfig,
+    /// Channels to the refresh worker and its push sender.
+    pub(crate) notify: crate::push::NotifyHub,
 }
 
 /// Chat function-tool services. Grouped so the many test states add one
@@ -170,6 +180,16 @@ pub fn routes(state: Arc<ApiState>) -> axum::Router {
         .route("/v1/management/usage/spend", get(management::usage_spend))
         .route("/v1/management/bans", get(management::list_bans))
         .route("/v1/management/refresh", post(management::post_refresh))
+        .route("/v1/management/push", get(push::list_push))
+        .route(
+            "/v1/management/push/subscriptions",
+            post(push::post_subscription),
+        )
+        .route(
+            "/v1/management/push/subscriptions/{id}",
+            axum::routing::patch(push::patch_subscription).delete(push::delete_subscription),
+        )
+        .route("/v1/management/push/test/{id}", post(push::post_test))
         .route(
             "/v1/management/models/knowledge",
             get(management::get_model_knowledge).post(management::post_model_knowledge),

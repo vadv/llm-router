@@ -21,6 +21,7 @@ pub mod event_kind {
     pub const BAN_EXPIRED: &str = "ban_expired";
     pub const CATALOG_ERROR: &str = "catalog_error";
     pub const BALANCE_ERROR: &str = "balance_error";
+    pub const PUSH_ALERT: &str = "push_alert";
     pub const SERVER_STARTED: &str = "server_started";
     pub const MODEL_SWITCH: &str = "model_switch";
     pub const ALL_MODELS_FAILED: &str = "all_models_failed";

@@ -4,6 +4,7 @@ import {
   IconActivity,
   IconArrowsExchange,
   IconBook,
+  IconBell,
   IconCalendarTime,
   IconChartArea,
   IconGauge,
@@ -24,6 +25,7 @@ import { ActivityPage } from "./pages/activity";
 import { BalancesPage } from "./pages/balances";
 import { LimitsPage } from "./pages/limits";
 import { HistoryPage } from "./pages/history";
+import { NotificationsPage } from "./pages/notifications";
 import { OverviewPage } from "./pages/overview";
 import { PoolsPage } from "./pages/pools";
 import { ProvidersPage } from "./pages/providers";
@@ -48,6 +50,7 @@ const NAV: { route: Route; label: string; icon: typeof IconLayoutDashboard }[] =
     { route: "activity", label: "Router events", icon: IconActivity },
     { route: "wiki", label: "Model Wiki", icon: IconBook },
     { route: "chat", label: "Chat", icon: IconMessages },
+    { route: "notifications", label: "Notifications", icon: IconBell },
   ];
 
 // The label the browser tab and the command menu use. The sidebar says the
@@ -63,6 +66,7 @@ const TITLES: Record<Route, string> = {
   activity: "Router events",
   wiki: "Model Wiki",
   chat: "Chat",
+  notifications: "Notifications",
 };
 
 export function App() {
@@ -281,6 +285,7 @@ function Dashboard({ lock }: { lock: () => void }) {
             {route === "limits" && <LimitsPage />}
             {route === "activity" && <ActivityPage />}
             {route === "wiki" && <WikiPage />}
+            {route === "notifications" && <NotificationsPage />}
             {route === "chat" && (
               <Suspense fallback={<ChatLoading />}>
                 <ChatPage />
