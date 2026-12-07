@@ -68,24 +68,35 @@ pub async fn list_pools(State(state): State<Arc<ApiState>>, headers: HeaderMap) 
             Err(e) => return internal(&e.0),
         }
     };
-    // Derived context is the minimum of member windows; read the live catalog
-    // under its own short lock.
-    let contexts = {
+    // Derived context is the minimum of member windows, and presence is the
+    // live catalog's word on each member; both read the catalog under one
+    // short lock.
+    let derived = {
         let models = state.models.lock().unwrap();
-        pools
+        let contexts = pools
             .iter()
             .map(|pool| pool.context_tokens(&*models))
-            .collect::<Result<Vec<_>, _>>()
+            .collect::<Result<Vec<_>, _>>();
+        let presence: Vec<Vec<Option<bool>>> = pools
+            .iter()
+            .map(|pool| {
+                pool.members()
+                    .iter()
+                    .map(|m| member_present(&state, &models, m))
+                    .collect()
+            })
+            .collect();
+        contexts.map(|contexts| contexts.into_iter().zip(presence))
     };
-    let contexts = match contexts {
-        Ok(c) => c,
+    let derived = match derived {
+        Ok(d) => d,
         Err(e) => return internal(&e.0),
     };
     ok_json(json!({
         "pools": pools
             .iter()
-            .zip(contexts)
-            .map(|(pool, context)| pool_json(pool, context))
+            .zip(derived)
+            .map(|(pool, (context, presence))| pool_json(pool, context, &presence))
             .collect::<Vec<_>>()
     }))
 }
@@ -109,31 +120,70 @@ pub async fn get_pool(
     match pool {
         None => not_found("no such pool"),
         Some(pool) => {
-            let context = {
+            let derived = {
                 let models = state.models.lock().unwrap();
-                pool.context_tokens(&*models)
+                pool.context_tokens(&*models).map(|context| {
+                    let presence = pool
+                        .members()
+                        .iter()
+                        .map(|m| member_present(&state, &models, m))
+                        .collect::<Vec<_>>();
+                    (context, presence)
+                })
             };
-            match context {
-                Ok(context) => ok_json(pool_json(&pool, context)),
+            match derived {
+                Ok((context, presence)) => ok_json(pool_json(&pool, context, &presence)),
                 Err(e) => internal(&e.0),
             }
         }
     }
 }
 
-fn pool_json(pool: &Metamodel, context_tokens: Option<u64>) -> serde_json::Value {
+fn pool_json(
+    pool: &Metamodel,
+    context_tokens: Option<u64>,
+    presence: &[Option<bool>],
+) -> serde_json::Value {
     json!({
         "name": pool.id().as_str(),
-        "members": pool.members().iter().map(member_json).collect::<Vec<_>>(),
+        "members": pool
+            .members()
+            .iter()
+            .zip(presence)
+            .map(|(member, present)| member_json(member, *present))
+            .collect::<Vec<_>>(),
         "context_tokens": context_tokens,
     })
 }
 
-fn member_json(member: &ModelId) -> serde_json::Value {
+/// `present` is the provider's current word on the member: in its static
+/// list or in its latest catalog snapshot. A dynamic provider with no
+/// snapshot yet is `null`: unknown, not absent. A dropped model stays in
+/// the pool, unused, until it returns.
+fn member_json(member: &ModelId, present: Option<bool>) -> serde_json::Value {
     json!({
         "provider_id": member.provider().as_str(),
         "upstream_id": member.upstream(),
+        "present": present,
     })
+}
+
+fn member_present(
+    state: &Arc<ApiState>,
+    models: &crate::storage::catalog::ModelStore,
+    member: &ModelId,
+) -> Option<bool> {
+    let provider = state.providers.get(member.provider())?;
+    let statics = provider.static_models();
+    if !statics.is_empty() {
+        return Some(statics.iter().any(|s| s.upstream_id == member.upstream()));
+    }
+    match models.list(member.provider().as_str()) {
+        Ok(snapshot) if !snapshot.is_empty() => {
+            Some(snapshot.iter().any(|s| s.upstream_id == member.upstream()))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -2027,6 +2077,15 @@ mod tests {
             .map(|m| m["upstream_id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, ["m2", "m1"]);
+        // The API says which members the provider still lists: m1 is gone
+        // from the catalog and stays in the pool, marked absent.
+        let present: Vec<Option<bool>> = pool["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["present"].as_bool())
+            .collect();
+        assert_eq!(present, [Some(true), Some(false)]);
 
         // A model new to the pool still has to be in the catalog.
         let response = put("main", &["m2", "m1", "typo-model"])

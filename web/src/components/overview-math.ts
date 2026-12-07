@@ -8,6 +8,7 @@ export function overviewPeriod(value: string | null): Period {
 }
 
 // A member not on the ban list is not proof that an upstream can serve a call.
+// A member its provider no longer lists is skipped until it returns.
 export function poolCoverage(pools: Pool[], bans: Ban[]) {
   const memberId = (provider: string, model: string) => JSON.stringify([provider, model]);
   const blocked = new Set(bans.map((b) => memberId(b.provider_id, b.upstream_id)));
@@ -15,7 +16,10 @@ export function poolCoverage(pools: Pool[], bans: Ban[]) {
     .map((pool) => ({
       name: pool.name,
       total: pool.members.length,
-      free: pool.members.filter((m) => !blocked.has(memberId(m.provider_id, m.upstream_id))).length,
+      absent: pool.members.filter((m) => m.present === false).length,
+      free: pool.members.filter(
+        (m) => m.present !== false && !blocked.has(memberId(m.provider_id, m.upstream_id)),
+      ).length,
     }))
     .sort(
       (a, b) =>

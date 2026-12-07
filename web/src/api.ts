@@ -82,7 +82,9 @@ async function errorMessage(response: Response): Promise<string> {
 
 // ---- Shapes returned by the core. Null means "not reported", never zero. ----
 
-export type Member = { provider_id: string; upstream_id: string };
+/// `present` is the provider's current word on the member: false = no longer
+/// in its catalog (kept in the pool, skipped); null/absent = not known yet.
+export type Member = { provider_id: string; upstream_id: string; present?: boolean | null };
 export type Pool = { name: string; members: Member[] };
 
 export type RefreshStatus = { last_success_unix: number | null; last_error: string | null };

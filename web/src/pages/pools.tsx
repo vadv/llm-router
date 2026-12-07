@@ -245,6 +245,12 @@ export function PoolsPage() {
                     key={`${member.provider_id}/${member.upstream_id}`}
                     gap={8}
                     wrap="nowrap"
+                    style={member.present === false ? { opacity: 0.55 } : undefined}
+                    title={
+                      member.present === false
+                        ? "The provider's catalog no longer lists this model. It stays in the pool, skipped, until it returns."
+                        : undefined
+                    }
                   >
                     <Badge
                       variant={index ? "default" : "light"}
@@ -273,6 +279,11 @@ export function PoolsPage() {
                         {member.upstream_id}
                       </Text>
                     </ModelHoverCard>
+                      {member.present === false && (
+                        <Badge size="xs" color="gray" variant="outline" style={{ flexShrink: 0 }}>
+                          not in catalog
+                        </Badge>
+                      )}
                   </Group>
                 ))}
               </Stack>
