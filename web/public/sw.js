@@ -5,7 +5,9 @@
 self.addEventListener("push", (event) => {
   let payload = { title: "llm-router", body: "", topic: undefined, url: "#/overview" };
   try {
-    if (event.data) payload = { ...payload, ...event.data.json() };
+    const parsed = event.data ? event.data.json() : null;
+    if (parsed && typeof parsed === "object") payload = { ...payload, ...parsed };
+    else if (event.data) payload.body = event.data.text();
   } catch {
     if (event.data) payload.body = event.data.text();
   }
@@ -15,6 +17,8 @@ self.addEventListener("push", (event) => {
       // The tag is the meter id: a newer alert replaces the older one of
       // the same meter instead of piling up.
       tag: payload.topic || "llm-router",
+      // A newer alert for the same meter replaces the older one loudly.
+      renotify: true,
       data: { url: payload.url || "#/overview" },
     }),
   );

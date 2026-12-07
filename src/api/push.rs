@@ -85,7 +85,7 @@ pub async fn post_subscription(
     }
     // The endpoint is client-supplied and the router will POST to it: only
     // known push services, over https (SSRF).
-    if !crate::push::endpoint_allowed(&body.endpoint) {
+    if body.endpoint.len() > 2048 || !crate::push::endpoint_allowed(&body.endpoint) {
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_endpoint",

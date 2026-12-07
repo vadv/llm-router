@@ -234,8 +234,6 @@ pub struct NotificationsConfig {
     /// "low" at this percent left, and out at low + hysteresis_points.
     pub low_percent: f64,
     pub hysteresis_points: f64,
-    /// A further fall of this many percent points repeats a low alert.
-    pub drop_points: f64,
     /// A rise of this many percent points is a refill.
     pub refill_points: f64,
     /// While a meter stays exhausted, remind at most this often.
@@ -269,7 +267,6 @@ impl Default for NotificationsConfig {
             balances_interval: Duration::from_secs(300),
             low_percent: 20.0,
             hysteresis_points: 5.0,
-            drop_points: 5.0,
             refill_points: 10.0,
             reminder_hours: 24,
             sub_rate_per_hour: 6,
@@ -338,7 +335,6 @@ struct RawNotifications {
     balances_interval_secs: Option<u64>,
     low_percent: Option<f64>,
     hysteresis_points: Option<f64>,
-    drop_points: Option<f64>,
     refill_points: Option<f64>,
     reminder_hours: Option<u64>,
     sub_rate_per_hour: Option<u32>,
@@ -358,19 +354,40 @@ struct RawAbsMin {
     min: f64,
 }
 
-fn notifications_config(raw: Option<RawNotifications>) -> NotificationsConfig {
+fn notifications_config(raw: Option<RawNotifications>) -> Result<NotificationsConfig, String> {
     let Some(raw) = raw else {
-        return NotificationsConfig::default();
+        return Ok(NotificationsConfig::default());
     };
     let defaults = NotificationsConfig::default();
-    NotificationsConfig {
+    // Only what breaks or spams when mistyped; everything else works with
+    // its default.
+    if let Some(secs) = raw.balances_interval_secs
+        && secs < 30
+    {
+        return Err(format!(
+            "notifications.balances_interval_secs must be at least 30, got {secs}"
+        ));
+    }
+    if let Some(hours) = raw.reminder_hours
+        && hours < 1
+    {
+        return Err("notifications.reminder_hours must be at least 1".into());
+    }
+    for (name, value) in [
+        ("sub_rate_per_hour", raw.sub_rate_per_hour.unwrap_or(1)),
+        ("breaker_per_hour", raw.breaker_per_hour.unwrap_or(1)),
+    ] {
+        if value < 1 {
+            return Err(format!("notifications.{name} must be at least 1"));
+        }
+    }
+    Ok(NotificationsConfig {
         balances_interval: Duration::from_secs(
             raw.balances_interval_secs
                 .unwrap_or(defaults.balances_interval.as_secs()),
         ),
         low_percent: raw.low_percent.unwrap_or(defaults.low_percent),
         hysteresis_points: raw.hysteresis_points.unwrap_or(defaults.hysteresis_points),
-        drop_points: raw.drop_points.unwrap_or(defaults.drop_points),
         refill_points: raw.refill_points.unwrap_or(defaults.refill_points),
         reminder_hours: raw.reminder_hours.unwrap_or(defaults.reminder_hours),
         sub_rate_per_hour: raw.sub_rate_per_hour.unwrap_or(defaults.sub_rate_per_hour),
@@ -389,7 +406,7 @@ fn notifications_config(raw: Option<RawNotifications>) -> NotificationsConfig {
                 min: m.min,
             })
             .collect(),
-    }
+    })
 }
 #[derive(serde::Deserialize)]
 struct RawProvider {
@@ -658,7 +675,7 @@ fn validate(raw: RawConfig, path: &Path) -> Result<Config, ConfigError> {
         http,
         retry,
         ban,
-        notifications: notifications_config(raw.notifications),
+        notifications: notifications_config(raw.notifications).map_err(err)?,
         knowledge,
         web_search,
         memory,
@@ -671,6 +688,21 @@ fn validate(raw: RawConfig, path: &Path) -> Result<Config, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_balances_interval_is_rejected_before_it_kills_the_worker() {
+        let err = parse(
+            "client_keys: [{alias: a, secret: b}]\nnotifications:\n  balances_interval_secs: 0\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("balances_interval_secs"), "{err}");
+        let err =
+            parse("client_keys: [{alias: a, secret: b}]\nnotifications:\n  reminder_hours: 0\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("reminder_hours"), "{err}");
+    }
 
     fn parse(yaml: &str) -> Result<Config, ConfigError> {
         let raw: RawConfig = serde_yaml::from_str(yaml).unwrap();

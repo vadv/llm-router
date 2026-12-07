@@ -163,9 +163,6 @@ pub fn spawn(
         balances_tick.tick().await;
         let mut ban_sweep = BanSweep::default();
         let mut streak: HashMap<String, u32> = HashMap::new();
-        // The first balances pass records state only: a restart must not
-        // replay a day of alerts.
-        let mut baseline = true;
         loop {
             tokio::select! {
                 _ = catalog_tick.tick() => {
@@ -175,7 +172,7 @@ pub fn spawn(
                     prune_stale_providers(&state);
                 }
                 _ = balances_tick.tick() => {
-                    balances_pass(&state, &cfg.notifications, &mut streak, &mut baseline).await;
+                    balances_pass(&state, &cfg.notifications, &mut streak).await;
                 }
                 cmd = cmds.recv() => {
                     let Some(Cmd::Refresh { what, ack }) = cmd else {
@@ -191,8 +188,7 @@ pub fn spawn(
                         prune_stale_providers(&state);
                     }
                     if what != "catalog" {
-                        balances_pass(&state, &cfg.notifications, &mut streak, &mut baseline)
-                            .await;
+                        balances_pass(&state, &cfg.notifications, &mut streak).await;
                     }
                     state
                         .refresh_running
@@ -267,7 +263,6 @@ async fn balances_pass(
     state: &ApiState,
     cfg: &crate::config::NotificationsConfig,
     streak: &mut HashMap<String, u32>,
-    baseline: &mut bool,
 ) {
     let reports = refresh_observations(state).await;
     let now = now_unix();
@@ -328,14 +323,10 @@ async fn balances_pass(
                 let _ = push.save_alert_state(&meter, rule, rule_state, now);
             }
         }
-        if *baseline {
-            continue; // state is fresh; no burst of prehistory
-        }
         for alert in alerts {
             dispatch(state, alert);
         }
     }
-    *baseline = false;
 }
 
 /// One alert becomes one router event and one push job. The queue may drop
@@ -353,7 +344,7 @@ fn dispatch(state: &ApiState, alert: crate::push::rules::Alert) {
             "body": alert.body,
         }),
     );
-    let _ = state.notify.jobs.try_send(crate::push::PushJob {
+    let job = crate::push::PushJob {
         rule: alert.rule,
         title: alert.title,
         body: alert.body,
@@ -362,7 +353,16 @@ fn dispatch(state: &ApiState, alert: crate::push::rules::Alert) {
         urgency: alert.urgency,
         ttl_secs: alert.ttl_secs,
         only_subscription: None,
-    });
+    };
+    if state.notify.jobs.try_send(job).is_err() {
+        emit(
+            state,
+            event_kind::PUSH_ALERT,
+            None,
+            &json!({ "rule": "push.queue_full", "severity": "warning",
+                     "body": "the push queue is full, an alert was dropped" }),
+        );
+    }
 }
 
 /// The only task that talks to push services: no lock is held across the
@@ -427,7 +427,10 @@ async fn deliver(
         }
         let mut job = job.clone();
         if let Some(n) = suppressed.remove(&sub.id) {
-            job.body = format!("{} (+{n} more alerts suppressed this hour)", job.body);
+            job.body = format!(
+                "{} (+{n} more alerts suppressed since the last delivery)",
+                job.body
+            );
         }
         let plaintext = crate::push::sender::job_plaintext(&job, cfg.show_amounts);
         let mut attempt = 0;
@@ -470,6 +473,22 @@ async fn deliver(
                     tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
                 }
                 other => {
+                    if matches!(other, SendOutcome::Auth) {
+                        // The router's clock or keys, not the browser's
+                        // subscription: say so once, do not mark the
+                        // subscription faulty.
+                        emit(
+                            state,
+                            event_kind::PUSH_ALERT,
+                            None,
+                            &json!({
+                                "rule": "push.auth",
+                                "severity": "critical",
+                                "body": "a push service rejected VAPID (keys or the router clock)",
+                            }),
+                        );
+                        break;
+                    }
                     let message = match other {
                         SendOutcome::BadRequest(body) => {
                             format!("push service rejected the message: {body}")

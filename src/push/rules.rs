@@ -27,7 +27,9 @@ pub const RULE_SYSTEM_DEGRADED: &str = "system.degraded";
 pub const RULE_SYSTEM_RECOVERED: &str = "system.recovered";
 pub const RULE_SYSTEM_RESTARTED: &str = "system.restarted";
 
-/// Every event a browser can switch on, with its severity.
+/// Every event a browser can switch on, with its severity. Only rules this
+/// release actually dispatches are listed: a checkbox that never fires is a
+/// lie. Pool/member/system events come back with their dispatcher.
 pub fn catalog() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![
         (
@@ -53,51 +55,16 @@ pub fn catalog() -> Vec<(&'static str, &'static str, &'static str)> {
             "A connection cannot be read",
         ),
         (RULE_PROVIDER_RECOVERED, "info", "A connection reads again"),
-        (
-            RULE_POOL_MODEL_GONE,
-            "warning",
-            "A pool member left its provider's catalog",
-        ),
-        (RULE_POOL_MODEL_RETURNED, "info", "A pool member came back"),
-        (
-            RULE_POOL_DEGRADED,
-            "critical",
-            "A pool is down to one usable member",
-        ),
-        (
-            RULE_MEMBER_BANNED,
-            "info",
-            "A member is banned after a quota error",
-        ),
-        (
-            RULE_ERROR_RATE,
-            "warning",
-            "Many requests failed in the last hour",
-        ),
-        (
-            RULE_SYSTEM_DEGRADED,
-            "critical",
-            "A router component is not healthy",
-        ),
-        (
-            RULE_SYSTEM_RECOVERED,
-            "info",
-            "A router component recovered",
-        ),
-        (RULE_SYSTEM_RESTARTED, "info", "The router started"),
     ]
 }
 
-/// The rules the first release can actually decide from a balance pass.
+/// What a new browser hears out of the box.
 pub fn default_events() -> Vec<String> {
     [
         RULE_EXHAUSTED,
         RULE_LOW,
         RULE_WONT_LAST,
         RULE_PROVIDER_FAILING,
-        RULE_POOL_MODEL_GONE,
-        RULE_POOL_DEGRADED,
-        RULE_SYSTEM_DEGRADED,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -331,7 +298,7 @@ pub fn window_policy(window: Option<&str>, cfg: &NotificationsConfig) -> WindowP
 
 // --- The alert itself. ---
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Alert {
     pub rule: String,
     pub severity: &'static str,
@@ -427,9 +394,62 @@ fn reset_text(row: &Observation, now: i64) -> String {
 
 // --- Evaluation. ---
 
+/// The absolute floor configured for a money-like meter that reports a
+/// remainder without a limit (`remaining` in hand, no percent).
+fn abs_floor(cfg: &NotificationsConfig, row: &Observation) -> Option<f64> {
+    cfg.account_min_abs
+        .iter()
+        .find(|m| {
+            m.provider_id == row.provider_id
+                && m.metric == row.metric
+                && m.unit.as_deref() == row.unit.as_deref()
+        })
+        .map(|m| m.min)
+}
+
+/// `exhausted` is edge-triggered with one reminder a day, whatever the meter
+/// reports: a spent fraction or a zero remainder. A stale reading decides
+/// nothing — a provider that went quiet must not keep reminding.
+fn exhausted_state(
+    row: &Observation,
+    states: &HashMap<String, RuleState>,
+    now: i64,
+    cfg: &NotificationsConfig,
+) -> (Option<Alert>, RuleState) {
+    let mut state = states.get(RULE_EXHAUSTED).cloned().unwrap_or_default();
+    let body = {
+        let reset = reset_text(row, now);
+        if reset.is_empty() {
+            "no quota left".to_string()
+        } else {
+            reset.trim_start_matches(',').to_string()
+        }
+    };
+    if is_exhausted(row) && now - row.observed_at_unix <= LAST_DAY {
+        if !state.active {
+            state.active = true;
+            state.at = now;
+            return (Some(alert(RULE_EXHAUSTED, row, body)), state);
+        }
+        if now - state.at >= cfg.reminder_hours as i64 * 3600 {
+            state.at = now;
+            return (
+                Some(alert(RULE_EXHAUSTED, row, "still exhausted".into())),
+                state,
+            );
+        }
+    } else if state.active && balance_reading(row).left.map(|l| l > 0.0).unwrap_or(false) {
+        // Only a trustworthy positive reading resets the edge.
+        state = RuleState::default();
+    }
+    (None, state)
+}
+
 /// Decide the alerts for one meter in one pass and the new rule states to
 /// persist. At most one alert comes out of a pass for a meter: the highest
-/// priority rule wins, a refill replaces everything.
+/// priority rule wins, a refill replaces everything. A rule that raised an
+/// alert but lost keeps its edge pending (its "notified" marker resets), so
+/// the alert goes out on a later pass instead of vanishing.
 pub fn evaluate_meter(
     row: &Observation,
     history: &[Observation],
@@ -447,9 +467,12 @@ pub fn evaluate_meter(
         .get(RULE_DROPPED)
         .and_then(|s| s.value)
         .or_else(|| states.get(RULE_REFILLED).and_then(|s| s.value));
-    // The refill row also remembers the window's reset instant.
+    // The refill row also remembers the window's reset instant. A window
+    // rolls only when its old reset actually passed: a driver that slides
+    // resets_at must not fake a refill every pass.
     let prev_reset = states.get(RULE_REFILLED).map(|s| s.bucket).unwrap_or(0);
-    let rolled = prev_reset != 0 && row.resets_at_unix.unwrap_or(0) > prev_reset;
+    let rolled =
+        prev_reset != 0 && prev_reset <= now && row.resets_at_unix.unwrap_or(0) > prev_reset;
     let refilled = matches!(
         (prev, percent),
         (Some(prev), Some(percent)) if percent - prev >= cfg.refill_points
@@ -472,139 +495,181 @@ pub fn evaluate_meter(
         };
         updates.push((RULE_REFILLED.to_string(), seen.clone()));
         updates.push((RULE_DROPPED.to_string(), seen));
-    } else if let Some(percent) = percent {
-        // low: enter at the threshold, leave above threshold + hysteresis,
-        // repeat only on a real further drop, at most once per min interval.
-        let mut low = states.get(RULE_LOW).cloned().unwrap_or_default();
-        let enter = cfg.low_percent;
-        let exit = cfg.low_percent + cfg.hysteresis_points;
-        if percent <= enter && !low.active {
-            low.active = true;
-            low.value = Some(percent);
-            low.at = now;
-            alerts.push((
-                2,
-                alert(
-                    RULE_LOW,
-                    row,
-                    format!("{:.0}% left{}", percent, reset_text(row, now)),
-                ),
-            ));
-        } else if low.active && percent >= exit {
-            low = RuleState::default();
-        } else if low.active {
-            let fell = low
-                .value
-                .map(|v| v - percent >= policy.step_points)
-                .unwrap_or(false);
-            let quiet = now - low.at >= policy.min_interval_secs;
-            if fell && quiet {
-                low.value = Some(percent);
+    } else {
+        let (exhausted_alert, exhausted) = exhausted_state(row, states, now, cfg);
+        if let Some(alert) = exhausted_alert {
+            alerts.push((0, alert));
+        }
+        updates.push((RULE_EXHAUSTED.to_string(), exhausted));
+
+        // While the meter is empty, low/dropped/wont_last are subsumed by
+        // `exhausted`: they would only nag on top of it.
+        if let Some(percent) = percent {
+            // The refill detector compares against the previous reading even
+            // across an exhausted spell, so tracking moves out of the gate.
+            let mut change = states.get(RULE_DROPPED).cloned().unwrap_or_default();
+            let mut fill = states.get(RULE_REFILLED).cloned().unwrap_or_default();
+            if !is_exhausted(row) {
+                // low: enter at the threshold, leave above threshold + hysteresis,
+                // repeat only on a real further drop, at most once per min interval.
+                let mut low = states.get(RULE_LOW).cloned().unwrap_or_default();
+                let enter = cfg.low_percent;
+                let exit = cfg.low_percent + cfg.hysteresis_points;
+                if percent <= enter && !low.active {
+                    low.active = true;
+                    low.value = Some(percent);
+                    low.at = now;
+                    alerts.push((
+                        2,
+                        alert(
+                            RULE_LOW,
+                            row,
+                            format!("{:.0}% left{}", percent, reset_text(row, now)),
+                        ),
+                    ));
+                } else if low.active && percent >= exit {
+                    low = RuleState::default();
+                } else if low.active {
+                    let fell = low
+                        .value
+                        .map(|v| v - percent >= policy.step_points)
+                        .unwrap_or(false);
+                    let quiet = now - low.at >= policy.min_interval_secs;
+                    if fell && quiet {
+                        low.value = Some(percent);
+                        low.at = now;
+                        alerts.push((
+                            2,
+                            alert(
+                                RULE_LOW,
+                                row,
+                                format!("{:.0}% left and falling{}", percent, reset_text(row, now)),
+                            ),
+                        ));
+                    }
+                }
+                updates.push((RULE_LOW.to_string(), low));
+
+                // dropped: a steep fall between two readings.
+                if let Some(prev) = prev
+                    && prev - percent >= policy.step_points
+                    && now - change.at >= policy.min_interval_secs
+                {
+                    change.at = now;
+                    alerts.push((
+                        3,
+                        alert(
+                            RULE_DROPPED,
+                            row,
+                            format!("from {:.0}% to {:.0}% left", prev, percent),
+                        ),
+                    ));
+                }
+
+                // wont_last: alert on every downward ETA bucket crossing, and
+                // keep the smallest bucket until the meter refills. The min
+                // interval also holds a meter that flickers in and out of
+                // "will not last" to one voice.
+                let mut wont = states.get(RULE_WONT_LAST).cloned().unwrap_or_default();
+                if let Outlook::Short { runs_out_at, .. } = limit_outlook(row, history, now) {
+                    let hours_left = (runs_out_at - now) as f64 / 3600.0;
+                    let bucket = if hours_left < 1.0 {
+                        1
+                    } else if hours_left < 6.0 {
+                        2
+                    } else if hours_left < 24.0 {
+                        3
+                    } else {
+                        3 + (hours_left / 24.0).ceil() as i64
+                    };
+                    if (wont.bucket == 0 || bucket < wont.bucket)
+                        && now - wont.at >= policy.min_interval_secs
+                    {
+                        wont.bucket = bucket;
+                        wont.at = now;
+                        wont.active = true;
+                        alerts.push((
+                            1,
+                            alert(
+                                RULE_WONT_LAST,
+                                row,
+                                format!(
+                                    "runs out in {:.1} h at the current pace, before its reset",
+                                    hours_left
+                                ),
+                            ),
+                        ));
+                    }
+                } else if wont.active
+                    && !matches!(limit_outlook(row, history, now), Outlook::Short { .. })
+                {
+                    wont.active = false;
+                    wont.bucket = 0;
+                }
+                updates.push((RULE_WONT_LAST.to_string(), wont));
+            }
+            change.value = Some(percent);
+            updates.push((RULE_DROPPED.to_string(), change));
+            fill.value = Some(percent);
+            fill.bucket = row.resets_at_unix.unwrap_or(0);
+            updates.push((RULE_REFILLED.to_string(), fill));
+        } else if let (Some(left), Some(floor)) = (reading.left, abs_floor(cfg, row))
+            && !is_exhausted(row)
+        {
+            // A money-like meter without a limit: the configured floor is the
+            // "low" band, in absolute units. `exhausted` above already reads
+            // the raw amounts, so zero is covered whatever the meter says.
+            let mut low = states.get(RULE_LOW).cloned().unwrap_or_default();
+            let unit = row.unit.as_deref().unwrap_or("");
+            let band = (floor * 0.1).max(1e-9);
+            if left <= floor && !low.active {
+                low.active = true;
+                low.value = Some(left);
                 low.at = now;
                 alerts.push((
                     2,
                     alert(
                         RULE_LOW,
                         row,
-                        format!("{:.0}% left and falling{}", percent, reset_text(row, now)),
+                        format!("{left:.2} {unit} left, under the floor"),
                     ),
                 ));
+            } else if low.active && left >= floor + band {
+                low = RuleState::default();
+            } else if low.active {
+                let fell = low.value.map(|v| v - left >= band).unwrap_or(false);
+                let quiet = now - low.at >= policy.min_interval_secs;
+                if fell && quiet {
+                    low.value = Some(left);
+                    low.at = now;
+                    alerts.push((
+                        2,
+                        alert(RULE_LOW, row, format!("{left:.2} {unit} left and falling")),
+                    ));
+                }
             }
+            updates.push((RULE_LOW.to_string(), low));
         }
-        updates.push((RULE_LOW.to_string(), low));
-
-        // dropped: a steep fall between two readings.
-        let mut change = states.get(RULE_DROPPED).cloned().unwrap_or_default();
-        if let Some(prev) = prev
-            && prev - percent >= policy.step_points
-            && now - change.at >= policy.min_interval_secs
-        {
-            change.at = now;
-            alerts.push((
-                3,
-                alert(
-                    RULE_DROPPED,
-                    row,
-                    format!("from {:.0}% to {:.0}% left", prev, percent),
-                ),
-            ));
-        }
-        change.value = Some(percent);
-        updates.push((RULE_DROPPED.to_string(), change));
-
-        let mut fill = states.get(RULE_REFILLED).cloned().unwrap_or_default();
-        fill.value = Some(percent);
-        fill.bucket = row.resets_at_unix.unwrap_or(0);
-        updates.push((RULE_REFILLED.to_string(), fill));
-
-        // exhausted: edge-triggered, one reminder a day while it lasts.
-        let mut exhausted = states.get(RULE_EXHAUSTED).cloned().unwrap_or_default();
-        if is_exhausted(row) {
-            if !exhausted.active {
-                exhausted.active = true;
-                exhausted.at = now;
-                alerts.push((
-                    0,
-                    alert(
-                        RULE_EXHAUSTED,
-                        row,
-                        reset_text(row, now).trim_start_matches(',').to_string(),
-                    ),
-                ));
-            } else if now - exhausted.at >= cfg.reminder_hours as i64 * 3600 {
-                exhausted.at = now;
-                alerts.push((0, alert(RULE_EXHAUSTED, row, "still exhausted".into())));
-            }
-        } else if exhausted.active && percent > 0.0 {
-            exhausted = RuleState::default();
-        }
-        updates.push((RULE_EXHAUSTED.to_string(), exhausted));
-
-        // wont_last: alert on every downward ETA bucket crossing, and keep
-        // the smallest bucket until the meter refills.
-        let mut wont = states.get(RULE_WONT_LAST).cloned().unwrap_or_default();
-        if let Outlook::Short { runs_out_at, .. } = limit_outlook(row, history, now) {
-            let hours_left = (runs_out_at - now) as f64 / 3600.0;
-            let bucket = if hours_left < 1.0 {
-                1
-            } else if hours_left < 6.0 {
-                2
-            } else if hours_left < 24.0 {
-                3
-            } else {
-                3 + (hours_left / 24.0).ceil() as i64
-            };
-            if wont.bucket == 0 || bucket < wont.bucket {
-                wont.bucket = bucket;
-                wont.at = now;
-                wont.active = true;
-                alerts.push((
-                    1,
-                    alert(
-                        RULE_WONT_LAST,
-                        row,
-                        format!(
-                            "runs out in {:.1} h at the current pace, before its reset",
-                            hours_left
-                        ),
-                    ),
-                ));
-            }
-        } else if wont.active && !matches!(limit_outlook(row, history, now), Outlook::Short { .. })
-        {
-            wont.active = false;
-            wont.bucket = 0;
-        }
-        updates.push((RULE_WONT_LAST.to_string(), wont));
     }
 
     alerts.sort_by_key(|(priority, _)| *priority);
     let mut out = Vec::new();
-    if let Some((_, top)) = alerts.into_iter().next() {
-        out.push(top); // one alert per meter per pass; states carry the rest
+    if let Some((_, top)) = alerts.first() {
+        // Only the winner's edge counts as sent. A loser keeps its pending
+        // edge — marker reset, values progressed — and speaks on a later pass.
+        let winner = top.rule.clone();
+        for (rule, state) in &mut updates {
+            if *rule != winner && alerts.iter().any(|(_, a)| a.rule == *rule) {
+                state.active = false;
+                state.at = 0;
+                state.bucket = 0;
+            }
+        }
+        out.push(top.clone());
     }
     (out, updates)
 }
+
 /// Provider-level rule from one refresh report: `failing` after two
 /// consecutive failures, `recovered` on the way back.
 pub fn provider_alerts(
@@ -811,6 +876,89 @@ mod tests {
         for a in &alerts {
             assert_ne!(a.rule, RULE_REFILLED);
         }
+    }
+
+    /// A money account reports a remainder without a limit (DeepSeek CNY):
+    /// `exhausted` at zero and the configured floor as "low".
+    #[test]
+    fn a_meter_without_a_limit_still_gets_exhausted_and_low() {
+        let now = 1_700_000_000;
+        let mut cfg = config();
+        cfg.account_min_abs = vec![crate::config::AbsMin {
+            provider_id: "deepseek".into(),
+            metric: "money".into(),
+            unit: Some("CNY".into()),
+            min: 10.0,
+        }];
+        let row = |left: f64, at: i64| Observation {
+            provider_id: "deepseek".into(),
+            resource: "account".into(),
+            metric: "money".into(),
+            unit: Some("CNY".into()),
+            limit: None,
+            usage: None,
+            remaining: Some(left.to_string()),
+            window: None,
+            resets_at_unix: None,
+            observed_at_unix: at,
+        };
+        let states = &HashMap::new();
+        let (alerts, updates) = evaluate_meter(&row(7.0, now), &[], states, now, &cfg);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, RULE_LOW, "7 CNY is under the 10 CNY floor");
+
+        // 5 CNY: a further fall past the band repeats the alert after the
+        // account-class interval (1 h).
+        let mut states = HashMap::new();
+        for (rule, state) in updates {
+            states.insert(rule, state);
+        }
+        let (alerts, updates) =
+            evaluate_meter(&row(5.0, now + 3600), &[], &states, now + 3600, &cfg);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, RULE_LOW);
+
+        // Zero: exhausted, whatever the meter reports.
+        let mut states = HashMap::new();
+        for (rule, state) in updates {
+            states.insert(rule, state);
+        }
+        let (alerts, _) = evaluate_meter(&row(0.0, now + 7200), &[], &states, now + 7200, &cfg);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, RULE_EXHAUSTED);
+    }
+
+    /// The alert of a rule that lost the pass stays pending: it must reach
+    /// the user on a later pass instead of vanishing.
+    #[test]
+    fn a_losing_rule_keeps_its_alert_pending() {
+        fn row_in(used: f64, observed_at: i64, resets_at: i64) -> Observation {
+            let mut row = obs(used, observed_at);
+            row.resets_at_unix = Some(resets_at);
+            row
+        }
+        let now = 1_700_000_000;
+        // 8% left: `wont_last` (priority 1) and `low` entry (2) fire in the
+        // same pass; wont_last wins.
+        let history = vec![row_in(0.70, now - 3600, 1_700_010_800)];
+        let row = row_in(0.92, now, 1_700_010_800);
+        let (alerts, updates) = one(&row, &history, &HashMap::new(), now);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].rule, RULE_WONT_LAST);
+        let mut states = HashMap::new();
+        for (rule, state) in updates {
+            states.insert(rule, state);
+        }
+        assert!(
+            !states.get(RULE_LOW).unwrap().active,
+            "the lost low edge stays pending"
+        );
+
+        // Next pass: wont_last has nothing new to say, the pending low
+        // finally speaks.
+        let (alerts, _) = one(&row, &history, &states, now + 1800);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert_eq!(alerts[0].rule, RULE_LOW);
     }
 
     #[test]
