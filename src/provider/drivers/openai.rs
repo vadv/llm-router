@@ -40,6 +40,9 @@ pub enum TransportFailure {
 
 /// Classification-relevant body cap. The full body is never needed.
 const BODY_LIMIT: usize = 4096;
+/// Sent on every upstream request: OpenCode Go asks clients to identify with
+/// their own user agent, not a generic HTTP library (docs, "Where can I use it?").
+pub(crate) const USER_AGENT: &str = concat!("llm-router/", env!("CARGO_PKG_VERSION"));
 
 /// One connection's Chat Completions endpoint. `base_url` includes the
 /// version path (e.g. `https://api.example.com/v1`).
@@ -67,6 +70,7 @@ pub enum AuthKind {
 impl ChatCompletionsTransport {
     pub fn new(base_url: &str, api_key: Option<&str>, timeouts: HttpTimeouts) -> Self {
         let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
             .connect_timeout(timeouts.connect)
             // One transport never shares its credentials with another
             // connection: dispatch is explicit below, redirects refused.
@@ -74,6 +78,7 @@ impl ChatCompletionsTransport {
             .build()
             .expect("reqwest client with only timeouts configured");
         let catalog_http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
             .connect_timeout(timeouts.catalog_connect)
             .redirect(reqwest::redirect::Policy::none())
             .build()

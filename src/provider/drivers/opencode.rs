@@ -198,6 +198,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/models"))
+            .and(header(
+                "user-agent",
+                crate::provider::drivers::openai::USER_AGENT,
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "object": "list",
                 "data": [
@@ -222,6 +226,10 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .and(header("x-opencode-session", "conversation-7"))
+            .and(header(
+                "user-agent",
+                crate::provider::drivers::openai::USER_AGENT,
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id": "c1", "object": "chat.completion",
                 "choices": [{"index": 0, "finish_reason": "stop",
