@@ -2,7 +2,7 @@
 // dynamic model catalog. A failed poll never wipes the last snapshot, and
 // no lock is held across network calls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +22,7 @@ pub struct RefreshStatus {
     pub last_error: Option<String>,
 }
 
-fn now_unix() -> i64 {
+pub(crate) fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -122,21 +122,82 @@ pub async fn refresh_catalogs(state: &ApiState) {
     }
 }
 
-/// Run the refresh loop in the background at the configured interval. The
-/// initial refresh already ran before the listener was bound. Every tick
-/// also sweeps expired bans into the event log and enforces retention.
-pub fn spawn(state: Arc<ApiState>, interval: Duration, retention: Duration) {
+/// Worker command. Manual refreshes are serialized with the periodic
+/// passes in one place, so scheduled and manual work can never run at the
+/// same time and double-write the same readings (or double-alert).
+pub enum Cmd {
+    Refresh {
+        what: String,
+        ack: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+}
+
+/// What one connection answered in one balances pass. The class of a
+/// failure survives into the alert rules: 429 is not exhaustion.
+pub struct ProviderReport {
+    pub provider: String,
+    pub failed: bool,
+    pub error_class: Option<String>,
+}
+
+pub struct WorkerConfig {
+    pub catalog_interval: Duration,
+    pub notifications: crate::config::NotificationsConfig,
+}
+
+/// Run the worker: catalogs and maintenance at the configured interval,
+/// balances on their own (shorter) cadence, manual refreshes on command.
+/// The initial catalog refresh already ran before the listener is bound.
+pub fn spawn(
+    state: Arc<ApiState>,
+    mut cmds: tokio::sync::mpsc::Receiver<Cmd>,
+    jobs: tokio::sync::mpsc::Receiver<crate::push::PushJob>,
+    cfg: WorkerConfig,
+    retention: Duration,
+) {
+    tokio::spawn(sender_task(Arc::clone(&state), jobs));
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(interval);
-        tick.tick().await; // completes immediately; the first real refresh follows
+        let mut catalog_tick = tokio::time::interval(cfg.catalog_interval);
+        let mut balances_tick = tokio::time::interval(cfg.notifications.balances_interval);
+        catalog_tick.tick().await; // completes immediately; the first real refresh follows
+        balances_tick.tick().await;
         let mut ban_sweep = BanSweep::default();
+        let mut streak: HashMap<String, u32> = HashMap::new();
         loop {
-            refresh_catalogs(&state).await;
-            refresh_observations(&state).await;
-            ban_sweep.tick(&state);
-            purge_retention(&state, retention);
-            prune_stale_providers(&state);
-            tick.tick().await;
+            tokio::select! {
+                _ = catalog_tick.tick() => {
+                    refresh_catalogs(&state).await;
+                    ban_sweep.tick(&state);
+                    purge_retention(&state, retention);
+                    prune_stale_providers(&state);
+                }
+                _ = balances_tick.tick() => {
+                    balances_pass(&state, &cfg.notifications, &mut streak).await;
+                }
+                cmd = cmds.recv() => {
+                    let Some(Cmd::Refresh { what, ack }) = cmd else {
+                        break;
+                    };
+                    state
+                        .refresh_running
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    if what != "balances" {
+                        refresh_catalogs(&state).await;
+                        ban_sweep.tick(&state);
+                        purge_retention(&state, retention);
+                        prune_stale_providers(&state);
+                    }
+                    if what != "catalog" {
+                        balances_pass(&state, &cfg.notifications, &mut streak).await;
+                    }
+                    state
+                        .refresh_running
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(ack) = ack {
+                        let _ = ack.send(());
+                    }
+                }
+            }
         }
     });
 }
@@ -144,10 +205,18 @@ pub fn spawn(state: Arc<ApiState>, interval: Duration, retention: Duration) {
 /// Collect one round of balance indicators and local engine states. Both
 /// come from the drivers themselves; a driver that reports none (or fails)
 /// simply stores nothing for this round — an error never deletes the last
-/// observation.
-pub async fn refresh_observations(state: &ApiState) {
+/// observation. What each connection answered is returned for the alert
+/// rules.
+pub async fn refresh_observations(state: &ApiState) -> Vec<ProviderReport> {
+    let mut reports = Vec::new();
     for (id, provider) in state.providers.connections() {
-        match provider.driver().fetch_observations().await {
+        let outcome = provider.driver().fetch_observations().await;
+        let failed = outcome.is_err();
+        let error_class = match &outcome {
+            Err(e) => Some(e.class.as_str().to_owned()),
+            Ok(_) => None,
+        };
+        match outcome {
             Ok(Some(indicators)) => {
                 let observed_at_unix = now_unix();
                 // The lock is taken only after the await: never across the
@@ -177,12 +246,266 @@ pub async fn refresh_observations(state: &ApiState) {
                 &json!({ "error": e.message }),
             ),
         }
+        reports.push(ProviderReport {
+            provider: id.as_str().to_owned(),
+            failed,
+            error_class,
+        });
         if let Ok(Some(local)) = provider.driver().fetch_local_state().await {
             state.providers.update_local_state(&id, local);
         }
     }
+    reports
 }
 
+/// One balances pass: store the readings, then let the alert rules speak.
+async fn balances_pass(
+    state: &ApiState,
+    cfg: &crate::config::NotificationsConfig,
+    streak: &mut HashMap<String, u32>,
+) {
+    let reports = refresh_observations(state).await;
+    let now = now_unix();
+    for report in &reports {
+        let failed = report.failed;
+        for alert in crate::push::rules::provider_alerts(
+            &report.provider,
+            failed,
+            report.error_class.as_deref(),
+            streak,
+            now,
+        ) {
+            dispatch(state, alert);
+        }
+    }
+
+    type Series = (
+        crate::storage::balances::Observation,
+        Vec<crate::storage::balances::Observation>,
+    );
+    let series: Vec<Series> = {
+        let store = state.balances.lock().unwrap();
+        let latest = store.latest(None).unwrap_or_default();
+        let mut out = Vec::with_capacity(latest.len());
+        for row in latest {
+            let filter = crate::storage::balances::HistoryFilter {
+                provider_id: Some(&row.provider_id),
+                resource: Some(&row.resource),
+                metric: Some(&row.metric),
+                unit: row.unit.as_deref(),
+                window: row.window.as_deref(),
+                since_unix: Some(now - 26 * 3600),
+                to_unix: None,
+            };
+            let history = store.history(&filter, 500).unwrap_or_default();
+            out.push((row, history));
+        }
+        out
+    };
+
+    for (row, history) in series {
+        let meter = crate::storage::push::MeterKey {
+            provider: &row.provider_id,
+            resource: &row.resource,
+            metric: &row.metric,
+            unit: row.unit.as_deref(),
+            window: row.window.as_deref(),
+        };
+        let states = {
+            let push = state.push.lock().unwrap();
+            push.alert_states(&meter).unwrap_or_default()
+        };
+        let (alerts, updates) =
+            crate::push::rules::evaluate_meter(&row, &history, &states, now, cfg);
+        {
+            let push = state.push.lock().unwrap();
+            for (rule, rule_state) in &updates {
+                let _ = push.save_alert_state(&meter, rule, rule_state, now);
+            }
+        }
+        for alert in alerts {
+            dispatch(state, alert);
+        }
+    }
+}
+
+/// One alert becomes one router event and one push job. The queue may drop
+/// a job under pressure: an alert is transient by design.
+fn dispatch(state: &ApiState, alert: crate::push::rules::Alert) {
+    emit(
+        state,
+        event_kind::PUSH_ALERT,
+        None,
+        &json!({
+            "rule": alert.rule,
+            "severity": alert.severity,
+            "topic": alert.topic,
+            "title": alert.title,
+            "body": alert.body,
+        }),
+    );
+    let job = crate::push::PushJob {
+        rule: alert.rule,
+        title: alert.title,
+        body: alert.body,
+        topic: alert.topic,
+        url: alert.url,
+        urgency: alert.urgency,
+        ttl_secs: alert.ttl_secs,
+        only_subscription: None,
+    };
+    if state.notify.jobs.try_send(job).is_err() {
+        emit(
+            state,
+            event_kind::PUSH_ALERT,
+            None,
+            &json!({ "rule": "push.queue_full", "severity": "warning",
+                     "body": "the push queue is full, an alert was dropped" }),
+        );
+    }
+}
+
+/// The only task that talks to push services: no lock is held across the
+/// network. Hourly budgets cap a burst; what they swallow is summarized
+/// into the next message instead of lost or spammed.
+async fn sender_task(
+    state: Arc<ApiState>,
+    mut jobs: tokio::sync::mpsc::Receiver<crate::push::PushJob>,
+) {
+    let http = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
+        Ok(http) => http,
+        Err(e) => {
+            eprintln!("[push] http client: {e}");
+            return;
+        }
+    };
+    let mut stamps: Vec<(String, i64)> = Vec::new();
+    let mut suppressed: HashMap<String, u32> = HashMap::new();
+    while let Some(job) = jobs.recv().await {
+        deliver(&state, &http, &job, &mut stamps, &mut suppressed).await;
+    }
+}
+
+async fn deliver(
+    state: &ApiState,
+    http: &reqwest::Client,
+    job: &crate::push::PushJob,
+    stamps: &mut Vec<(String, i64)>,
+    suppressed: &mut HashMap<String, u32>,
+) {
+    use crate::push::sender::SendOutcome;
+
+    let cfg = &state.notify_cfg;
+    let subs: Vec<_> = state
+        .push
+        .lock()
+        .unwrap()
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            s.enabled
+                && match &job.only_subscription {
+                    Some(id) => &s.id == id,
+                    None => s.events.iter().any(|e| e == &job.rule),
+                }
+        })
+        .collect();
+    let now = now_unix();
+    stamps.retain(|(_, at)| now - *at < 3600);
+    let global = stamps.iter().filter(|(id, _)| id == "*").count() as u32;
+
+    for sub in subs {
+        let mine = stamps.iter().filter(|(id, _)| id == &sub.id).count() as u32;
+        if global >= cfg.breaker_per_hour || mine >= cfg.sub_rate_per_hour {
+            *suppressed.entry(sub.id.clone()).or_insert(0) += 1;
+            continue;
+        }
+        let mut job = job.clone();
+        if let Some(n) = suppressed.remove(&sub.id) {
+            job.body = format!(
+                "{} (+{n} more alerts suppressed since the last delivery)",
+                job.body
+            );
+        }
+        let plaintext = crate::push::sender::job_plaintext(&job, cfg.show_amounts);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let outcome = crate::push::sender::send(
+                http,
+                &state.push_keys,
+                &crate::push::sender::Target {
+                    endpoint: &sub.endpoint,
+                    p256dh: &sub.p256dh,
+                    auth: &sub.auth,
+                },
+                &crate::push::sender::Wire {
+                    plaintext: &plaintext,
+                    ttl_secs: job.ttl_secs,
+                    urgency: job.urgency.as_str(),
+                    topic: &job.topic,
+                },
+                now_unix(),
+            )
+            .await;
+            match outcome {
+                SendOutcome::Accepted => {
+                    let now = now_unix();
+                    stamps.push((sub.id.clone(), now));
+                    stamps.push(("*".to_string(), now));
+                    let _ = state.push.lock().unwrap().mark_accepted(&sub.id, now);
+                    break;
+                }
+                SendOutcome::Gone => {
+                    // 404/410: the subscription is dead, drop it.
+                    let _ = state.push.lock().unwrap().delete(&sub.id);
+                    break;
+                }
+                SendOutcome::RetryAfter(secs) if attempt < 3 => {
+                    tokio::time::sleep(Duration::from_secs(secs.min(60) as u64)).await;
+                }
+                SendOutcome::Error(_) if attempt < 3 => {
+                    tokio::time::sleep(Duration::from_secs(2u64.pow(attempt))).await;
+                }
+                other => {
+                    if matches!(other, SendOutcome::Auth) {
+                        // The router's clock or keys, not the browser's
+                        // subscription: say so once, do not mark the
+                        // subscription faulty.
+                        emit(
+                            state,
+                            event_kind::PUSH_ALERT,
+                            None,
+                            &json!({
+                                "rule": "push.auth",
+                                "severity": "critical",
+                                "body": "a push service rejected VAPID (keys or the router clock)",
+                            }),
+                        );
+                        break;
+                    }
+                    let message = match other {
+                        SendOutcome::BadRequest(body) => {
+                            format!("push service rejected the message: {body}")
+                        }
+                        SendOutcome::TooLarge => "payload too large for the push service".into(),
+                        SendOutcome::Auth => "vapid rejected (keys or the router clock)".into(),
+                        SendOutcome::RetryAfter(_) => "push service kept refusing".into(),
+                        SendOutcome::Error(message) => message,
+                        _ => "push failed".into(),
+                    };
+                    let _ = state.push.lock().unwrap().mark_error(&sub.id, &message);
+                    break;
+                }
+            }
+        }
+    }
+}
 /// Append one system event; a failing event write must not fail the
 /// operation that caused it.
 pub(crate) fn emit(
@@ -399,6 +722,17 @@ mod tests {
             refresh_running: std::sync::atomic::AtomicBool::new(false),
             history_writes: std::sync::Arc::new(Mutex::new(None)),
             chat: crate::api::ChatTools::for_tests(),
+            push: Mutex::new(
+                crate::storage::push::PushStore::new(
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+                .unwrap(),
+            ),
+            push_keys: std::sync::Arc::new(
+                crate::push::vapid::VapidKeys::generate("mailto:test".into()).unwrap(),
+            ),
+            notify_cfg: crate::config::NotificationsConfig::default(),
+            notify: crate::push::NotifyHub::detached(),
             events: std::sync::Arc::new(
                 crate::storage::events::EventStore::new(
                     rusqlite::Connection::open_in_memory().unwrap(),
@@ -509,6 +843,17 @@ mod tests {
             refresh_running: std::sync::atomic::AtomicBool::new(false),
             history_writes: std::sync::Arc::new(Mutex::new(None)),
             chat: crate::api::ChatTools::for_tests(),
+            push: Mutex::new(
+                crate::storage::push::PushStore::new(
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+                .unwrap(),
+            ),
+            push_keys: std::sync::Arc::new(
+                crate::push::vapid::VapidKeys::generate("mailto:test".into()).unwrap(),
+            ),
+            notify_cfg: crate::config::NotificationsConfig::default(),
+            notify: crate::push::NotifyHub::detached(),
             events: std::sync::Arc::new(
                 crate::storage::events::EventStore::new(
                     rusqlite::Connection::open_in_memory().unwrap(),
@@ -769,6 +1114,17 @@ mod tests {
             refresh_running: std::sync::atomic::AtomicBool::new(false),
             history_writes: std::sync::Arc::new(Mutex::new(None)),
             chat: crate::api::ChatTools::for_tests(),
+            push: Mutex::new(
+                crate::storage::push::PushStore::new(
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+                .unwrap(),
+            ),
+            push_keys: std::sync::Arc::new(
+                crate::push::vapid::VapidKeys::generate("mailto:test".into()).unwrap(),
+            ),
+            notify_cfg: crate::config::NotificationsConfig::default(),
+            notify: crate::push::NotifyHub::detached(),
             events: std::sync::Arc::new(
                 crate::storage::events::EventStore::new(
                     rusqlite::Connection::open_in_memory().unwrap(),

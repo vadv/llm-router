@@ -257,6 +257,17 @@ mod tests {
             refresh_running: std::sync::atomic::AtomicBool::new(false),
             history_writes: std::sync::Arc::new(Mutex::new(None)),
             chat: crate::api::ChatTools::for_tests(),
+            push: Mutex::new(
+                crate::storage::push::PushStore::new(
+                    rusqlite::Connection::open_in_memory().unwrap(),
+                )
+                .unwrap(),
+            ),
+            push_keys: std::sync::Arc::new(
+                crate::push::vapid::VapidKeys::generate("mailto:test".into()).unwrap(),
+            ),
+            notify_cfg: crate::config::NotificationsConfig::default(),
+            notify: crate::push::NotifyHub::detached(),
             events: std::sync::Arc::new(
                 crate::storage::events::EventStore::new(
                     rusqlite::Connection::open_in_memory().unwrap(),

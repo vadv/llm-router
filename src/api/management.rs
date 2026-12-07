@@ -253,25 +253,17 @@ pub async fn post_refresh(
             "what must be one of: all, catalog, balances",
         );
     }
-    // swap returns the previous value: false means no pass was running
-    // and this call starts one; true means keep the existing pass.
+    // One worker owns every pass; the manual one is queued next to the
+    // periodic ones, so they can never run at the same time. While a pass
+    // is already in flight it covers this request too — no second copy.
     if !state
         .refresh_running
-        .swap(true, std::sync::atomic::Ordering::SeqCst)
+        .load(std::sync::atomic::Ordering::SeqCst)
     {
-        let state = Arc::clone(&state);
-        let what = what.to_string();
-        tokio::spawn(async move {
-            if what != "balances" {
-                crate::schedule::refresh_catalogs(&state).await;
-            }
-            if what != "catalog" {
-                crate::schedule::refresh_observations(&state).await;
-            }
-            state
-                .refresh_running
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-        });
+        let _ = state
+            .notify
+            .cmd
+            .try_send(crate::schedule::Cmd::Refresh { what, ack: None });
     }
     let refresh = state.catalog_refresh.lock().unwrap().clone();
     let statuses: serde_json::Value = refresh
@@ -2863,7 +2855,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_runs_a_pass_and_reports_status() {
-        let st = state();
+        let st = crate::api::tests_support::worker_state();
         let base = serve(&st).await;
         let client = auth();
         let response = client

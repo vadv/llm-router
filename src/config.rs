@@ -202,6 +202,8 @@ pub struct Config {
     pub knowledge: Option<KnowledgeConfig>,
     /// Catalog and balance refresh interval. Design target: tens of minutes.
     pub schedule_interval: Duration,
+    /// Balance alerting and web push (plan: docs/push-notifications-plan.md).
+    pub notifications: NotificationsConfig,
     /// How long request history is kept.
     pub retention: Duration,
     /// Directory for the SQLite files.
@@ -222,6 +224,61 @@ impl std::fmt::Display for ConfigError {
 }
 impl std::error::Error for ConfigError {}
 
+/// When a balance reading deserves a push (§4 of
+/// docs/push-notifications-plan.md). Alerts follow change, not a heartbeat:
+/// the timer only caps how loud a falling meter may get.
+#[derive(Debug, Clone)]
+pub struct NotificationsConfig {
+    /// How often balances are polled; alert latency equals this.
+    pub balances_interval: Duration,
+    /// "low" at this percent left, and out at low + hysteresis_points.
+    pub low_percent: f64,
+    pub hysteresis_points: f64,
+    /// A rise of this many percent points is a refill.
+    pub refill_points: f64,
+    /// While a meter stays exhausted, remind at most this often.
+    pub reminder_hours: u64,
+    /// Per-subscription and per-router pushes per hour; the overflow is
+    /// summarized once instead of spammed.
+    pub sub_rate_per_hour: u32,
+    pub breaker_per_hour: u32,
+    /// Amounts (money, credits) go to lock screens by config only.
+    pub show_amounts: bool,
+    /// Per window class ("5h", "daily", "weekly", "monthly", "account"),
+    /// overriding the built-in table of step points and min intervals.
+    pub step_points: HashMap<String, f64>,
+    pub min_interval_secs: HashMap<String, u64>,
+    /// Absolute floor for account meters that report a remainder without a
+    /// limit (DeepSeek), keyed by (provider, metric, unit).
+    pub account_min_abs: Vec<AbsMin>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AbsMin {
+    pub provider_id: String,
+    pub metric: String,
+    pub unit: Option<String>,
+    pub min: f64,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        NotificationsConfig {
+            balances_interval: Duration::from_secs(300),
+            low_percent: 20.0,
+            hysteresis_points: 5.0,
+            refill_points: 10.0,
+            reminder_hours: 24,
+            sub_rate_per_hour: 6,
+            breaker_per_hour: 20,
+            show_amounts: false,
+            step_points: HashMap::new(),
+            min_interval_secs: HashMap::new(),
+            account_min_abs: Vec::new(),
+        }
+    }
+}
+
 // --- Serde structs that mirror the YAML shape. ---
 
 #[derive(serde::Deserialize)]
@@ -240,6 +297,7 @@ struct RawConfig {
     knowledge: Option<RawKnowledge>,
     web_search: Option<RawWebSearch>,
     memory: Option<RawMemory>,
+    notifications: Option<RawNotifications>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -271,6 +329,85 @@ struct RawMemory {
     recall_limit_max: Option<u32>,
 }
 
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawNotifications {
+    balances_interval_secs: Option<u64>,
+    low_percent: Option<f64>,
+    hysteresis_points: Option<f64>,
+    refill_points: Option<f64>,
+    reminder_hours: Option<u64>,
+    sub_rate_per_hour: Option<u32>,
+    breaker_per_hour: Option<u32>,
+    show_amounts: Option<bool>,
+    step_points: Option<HashMap<String, f64>>,
+    min_interval_secs: Option<HashMap<String, u64>>,
+    account_min_abs: Option<Vec<RawAbsMin>>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawAbsMin {
+    provider_id: String,
+    metric: String,
+    unit: Option<String>,
+    min: f64,
+}
+
+fn notifications_config(raw: Option<RawNotifications>) -> Result<NotificationsConfig, String> {
+    let Some(raw) = raw else {
+        return Ok(NotificationsConfig::default());
+    };
+    let defaults = NotificationsConfig::default();
+    // Only what breaks or spams when mistyped; everything else works with
+    // its default.
+    if let Some(secs) = raw.balances_interval_secs
+        && secs < 30
+    {
+        return Err(format!(
+            "notifications.balances_interval_secs must be at least 30, got {secs}"
+        ));
+    }
+    if let Some(hours) = raw.reminder_hours
+        && hours < 1
+    {
+        return Err("notifications.reminder_hours must be at least 1".into());
+    }
+    for (name, value) in [
+        ("sub_rate_per_hour", raw.sub_rate_per_hour.unwrap_or(1)),
+        ("breaker_per_hour", raw.breaker_per_hour.unwrap_or(1)),
+    ] {
+        if value < 1 {
+            return Err(format!("notifications.{name} must be at least 1"));
+        }
+    }
+    Ok(NotificationsConfig {
+        balances_interval: Duration::from_secs(
+            raw.balances_interval_secs
+                .unwrap_or(defaults.balances_interval.as_secs()),
+        ),
+        low_percent: raw.low_percent.unwrap_or(defaults.low_percent),
+        hysteresis_points: raw.hysteresis_points.unwrap_or(defaults.hysteresis_points),
+        refill_points: raw.refill_points.unwrap_or(defaults.refill_points),
+        reminder_hours: raw.reminder_hours.unwrap_or(defaults.reminder_hours),
+        sub_rate_per_hour: raw.sub_rate_per_hour.unwrap_or(defaults.sub_rate_per_hour),
+        breaker_per_hour: raw.breaker_per_hour.unwrap_or(defaults.breaker_per_hour),
+        show_amounts: raw.show_amounts.unwrap_or(defaults.show_amounts),
+        step_points: raw.step_points.unwrap_or_default(),
+        min_interval_secs: raw.min_interval_secs.unwrap_or_default(),
+        account_min_abs: raw
+            .account_min_abs
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| AbsMin {
+                provider_id: m.provider_id,
+                metric: m.metric,
+                unit: m.unit,
+                min: m.min,
+            })
+            .collect(),
+    })
+}
 #[derive(serde::Deserialize)]
 struct RawProvider {
     provider_id: String,
@@ -538,6 +675,7 @@ fn validate(raw: RawConfig, path: &Path) -> Result<Config, ConfigError> {
         http,
         retry,
         ban,
+        notifications: notifications_config(raw.notifications).map_err(err)?,
         knowledge,
         web_search,
         memory,
@@ -550,6 +688,21 @@ fn validate(raw: RawConfig, path: &Path) -> Result<Config, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zero_balances_interval_is_rejected_before_it_kills_the_worker() {
+        let err = parse(
+            "client_keys: [{alias: a, secret: b}]\nnotifications:\n  balances_interval_secs: 0\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("balances_interval_secs"), "{err}");
+        let err =
+            parse("client_keys: [{alias: a, secret: b}]\nnotifications:\n  reminder_hours: 0\n")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("reminder_hours"), "{err}");
+    }
 
     fn parse(yaml: &str) -> Result<Config, ConfigError> {
         let raw: RawConfig = serde_yaml::from_str(yaml).unwrap();

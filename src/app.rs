@@ -22,6 +22,9 @@ pub struct App {
     listen: String,
     schedule_interval: Duration,
     retention: Duration,
+    notifications: crate::config::NotificationsConfig,
+    cmds: tokio::sync::mpsc::Receiver<crate::schedule::Cmd>,
+    jobs: tokio::sync::mpsc::Receiver<crate::push::PushJob>,
 }
 
 impl App {
@@ -79,6 +82,16 @@ impl App {
             drop_report,
         );
         let chat = crate::api::ChatTools::build(&config)?;
+        let push = crate::storage::push::PushStore::new(storage::open_file(dir, DbRole::Push)?)?;
+        // One VAPID key pair for the lifetime of the router: every browser
+        // subscription is bound to its public half, so it lives in data_dir
+        // (0600) and a damaged file stops startup instead of rotating.
+        let push_keys = std::sync::Arc::new(crate::push::vapid::VapidKeys::load_or_create(
+            &dir.join("vapid.json"),
+            "mailto:llm-router@localhost".to_owned(),
+        )?);
+        let (cmd_tx, cmds) = tokio::sync::mpsc::channel(16);
+        let (jobs_tx, jobs) = tokio::sync::mpsc::channel(64);
         let state = Arc::new(ApiState {
             started_at_unix,
             keys: KeyAuthenticator::new(config.client_keys),
@@ -98,12 +111,22 @@ impl App {
             refresh_running: std::sync::atomic::AtomicBool::new(false),
             history_writes,
             chat,
+            push: Mutex::new(push),
+            push_keys,
+            notify_cfg: config.notifications.clone(),
+            notify: crate::push::NotifyHub {
+                cmd: cmd_tx,
+                jobs: jobs_tx,
+            },
         });
         Ok(Self {
             state,
             listen: config.listen,
             schedule_interval: config.schedule_interval,
             retention: config.retention,
+            notifications: config.notifications,
+            cmds,
+            jobs,
         })
     }
 
@@ -113,7 +136,16 @@ impl App {
         // catalog is already seeded from the config and the last persisted
         // snapshot; the schedule loop refreshes upstreams right after — a
         // slow provider must not delay the service.
-        crate::schedule::spawn(self.state.clone(), self.schedule_interval, self.retention);
+        crate::schedule::spawn(
+            self.state.clone(),
+            self.cmds,
+            self.jobs,
+            crate::schedule::WorkerConfig {
+                catalog_interval: self.schedule_interval,
+                notifications: self.notifications,
+            },
+            self.retention,
+        );
         // A start marker on the event timeline explains gaps in history and
         // the loss of RAM session bindings after a restart.
         crate::schedule::emit(
@@ -207,6 +239,7 @@ mod tests {
             data_dir: data_dir.display().to_string(),
             web_search: None,
             memory: None,
+            notifications: crate::config::NotificationsConfig::default(),
         }
     }
 

@@ -284,7 +284,7 @@ fn classify(failure: TransportFailure) -> DriverError {
 /// RFC3339 → unix seconds (Kimi reset times), without a datetime dependency.
 /// Accepts `YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`; anything else is None,
 /// never a guess.
-pub(super) fn rfc3339_to_unix(raw: &str) -> Option<i64> {
+pub(crate) fn rfc3339_to_unix(raw: &str) -> Option<i64> {
     let bytes = raw.as_bytes();
     if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
         return None;

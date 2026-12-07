@@ -30,6 +30,7 @@ import type {
   RequestBucket,
   UsageBucket,
   UsageStats,
+  PushSubscription,
 } from "./api";
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -708,6 +709,8 @@ if (
 )
   mockJobInProgress();
 
+let mockPushSubs: PushSubscription[] = [];
+
 export const mockApi: Api = {
   health: () => wait(health),
 
@@ -936,4 +939,46 @@ export const mockApi: Api = {
   researchStatus: () => wait(mockResearch(now())),
   startResearch: (force) => wait(startMockResearch(force, now())),
   cancelResearch: () => wait(cancelMockResearch()),
+  push: () =>
+    wait({
+      vapid_public_key: "BPmock-vapid-public-key-for-the-mock-dashboard-only",
+      events: [
+        { id: "balance.exhausted", severity: "critical", description: "A meter reached zero or its quota is spent" },
+        { id: "balance.low", severity: "warning", description: "A meter fell under the low threshold" },
+        { id: "balance.wont_last", severity: "warning", description: "It runs out before its reset at the current pace" },
+        { id: "balance.dropped", severity: "info", description: "A meter dropped steeply between readings" },
+        { id: "balance.refilled", severity: "info", description: "A reset or top-up was detected" },
+        { id: "provider.failing", severity: "critical", description: "A connection cannot be read" },
+        { id: "provider.recovered", severity: "info", description: "A connection reads again" },
+      ],
+      default_events: ["balance.exhausted", "balance.low", "balance.wont_last", "provider.failing"],
+      subscriptions: mockPushSubs,
+    }),
+  pushSubscribe: (subscription) => {
+    const id = `sub-${mockPushSubs.length + 1}`;
+    mockPushSubs = [
+      ...mockPushSubs,
+      {
+        id,
+        label: subscription.label,
+        events: subscription.events,
+        enabled: true,
+        created_at: now(),
+        last_accepted_at: null,
+        last_error: null,
+        consecutive_failures: 0,
+        key_alias: "main",
+      },
+    ];
+    return wait({ id });
+  },
+  pushUpdate: (id, patch) => {
+    mockPushSubs = mockPushSubs.map((s) => (s.id === id ? { ...s, ...patch } : s));
+    return wait({ id, updated: true });
+  },
+  pushDelete: (id) => {
+    mockPushSubs = mockPushSubs.filter((s) => s.id !== id);
+    return wait(undefined);
+  },
+  pushTest: (id) => wait({ id, queued: true }),
 };

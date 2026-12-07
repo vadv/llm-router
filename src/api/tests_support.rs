@@ -59,6 +59,27 @@ pub fn wait_history(
     None
 }
 
+/// Key `secret-one` wired to a real refresh worker: manual refreshes run
+/// for real, through the same queue production uses.
+pub fn worker_state() -> std::sync::Arc<ApiState> {
+    let (cmd, cmd_rx) = tokio::sync::mpsc::channel(8);
+    let (jobs, jobs_rx) = tokio::sync::mpsc::channel(8);
+    let mut state = test_state();
+    state.notify = crate::push::NotifyHub { cmd, jobs };
+    let state = std::sync::Arc::new(state);
+    crate::schedule::spawn(
+        std::sync::Arc::clone(&state),
+        cmd_rx,
+        jobs_rx,
+        crate::schedule::WorkerConfig {
+            catalog_interval: std::time::Duration::from_secs(3600),
+            notifications: crate::config::NotificationsConfig::default(),
+        },
+        std::time::Duration::from_secs(3600),
+    );
+    state
+}
+
 /// Key `secret-one`, provider `prov` (ZAI, unreachable example.invalid).
 pub fn test_state() -> ApiState {
     state_with_keys(
@@ -127,6 +148,15 @@ fn state_with_keys(
         catalog_refresh: Mutex::new(HashMap::new()),
         refresh_running: std::sync::atomic::AtomicBool::new(false),
         history_writes: std::sync::Arc::new(Mutex::new(None)),
+        push: Mutex::new(
+            crate::storage::push::PushStore::new(rusqlite::Connection::open_in_memory().unwrap())
+                .unwrap(),
+        ),
+        push_keys: std::sync::Arc::new(
+            crate::push::vapid::VapidKeys::generate("mailto:test".into()).unwrap(),
+        ),
+        notify_cfg: crate::config::NotificationsConfig::default(),
+        notify: crate::push::NotifyHub::detached(),
         chat: crate::api::ChatTools {
             web_search,
             memory: Mutex::new(
