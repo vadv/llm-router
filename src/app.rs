@@ -88,7 +88,7 @@ impl App {
         // (0600) and a damaged file stops startup instead of rotating.
         let push_keys = std::sync::Arc::new(crate::push::vapid::VapidKeys::load_or_create(
             &dir.join("vapid.json"),
-            "mailto:llm-router@localhost".to_owned(),
+            "mailto:ops@vadv.example".to_owned(),
         )?);
         let (cmd_tx, cmds) = tokio::sync::mpsc::channel(16);
         let (jobs_tx, jobs) = tokio::sync::mpsc::channel(64);
