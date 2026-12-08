@@ -70,6 +70,59 @@ function browserLabel(): string {
   return `${device} ${browser}`;
 }
 
+/// A browser guide, derived from its own capabilities: the page must show
+/// the path instead of making the owner search the web for it.
+export function guide(
+  opts: {
+    isSecure: boolean;
+    hasServiceWorker: boolean;
+    hasPushManager: boolean;
+    permission: string;
+    standalone: boolean;
+    userAgent: string;
+  },
+): string[] {
+  const ios = /iPhone|iPad/.test(opts.userAgent) || /Mac/.test(opts.userAgent) && "ontouchend" in globalThis;
+  const out: string[] = [];
+  if (!opts.isSecure) {
+    out.push(
+      "Open the dashboard over its https URL. Web Push is only available in a secure context; the LAN http address cannot subscribe.",
+    );
+    return out;
+  }
+  if (ios && !opts.standalone) {
+    out.push(
+      "On iPhone/iPad: tap Share → Add to Home Screen, then open the installed icon and return here. Push needs the installed app.",
+    );
+  }
+  if (!opts.hasServiceWorker || !opts.hasPushManager) {
+    out.push(
+      "This browser has no Push API. Use Safari 16.4+ (iOS Home Screen app), macOS Safari 16.1+, Chrome desktop, or Chrome on Android.",
+    );
+  }
+  if (opts.permission === "denied") {
+    if (ios || /Safari\//.test(opts.userAgent) && !/Chrome\//.test(opts.userAgent)) {
+      out.push(
+        "Notifications are blocked for this app. On iPhone: Settings → Notifications → llm-router → Allow Notifications. Then press Enable again.",
+      );
+    } else if (/Android/.test(opts.userAgent)) {
+      out.push(
+        "Chrome has blocked or hidden the prompt. Open the padlock → Site settings → Notifications → Allow (or long-press the app icon → App info → Notifications). Then press Enable again.",
+      );
+    } else {
+      out.push(
+        "Notifications are blocked. Open the padlock/site settings → Notifications → Allow, then press Enable again.",
+      );
+    }
+  }
+  if (opts.standalone || (opts.hasPushManager && opts.permission === "granted")) {
+    out.push(
+      "Chrome on Android receives pushes with the browser closed; desktop Chrome needs the browser running (in the background is fine). iOS delivers through APNs, the installed app may stay closed.",
+    );
+  }
+  return out;
+}
+
 type Capability = { name: string; ok: boolean; detail: string };
 
 export function NotificationsPage() {
@@ -81,6 +134,7 @@ export function NotificationsPage() {
     typeof Notification === "undefined" ? "unsupported" : Notification.permission,
   );
   const [subscription, setSubscription] = useState<PushSubscription | null>(null);
+  const [progress, setProgress] = useState("");
 
   useEffect(() => {
     let live = true;
@@ -158,11 +212,13 @@ export function NotificationsPage() {
   async function enable() {
     setBusy("enable");
     setError("");
+    setProgress("1/4 — register the service worker…");
     try {
       const push = info.data;
       if (!push) throw new Error("the router has not answered yet");
       const reg = await navigator.serviceWorker.register("/sw.js");
       const ready = await navigator.serviceWorker.ready;
+      setProgress("2/4 — request notification permission…");
       const existing = await ready.pushManager.getSubscription();
       const sub =
         existing ??
@@ -171,6 +227,7 @@ export function NotificationsPage() {
           applicationServerKey: urlBase64ToUint8Array(push.vapid_public_key) as BufferSource,
         }));
       setPermission(Notification.permission);
+      setProgress("3/4 — register this browser with the router…");
       const created = await api.pushSubscribe({
         endpoint: sub.endpoint,
         keys: {
@@ -187,11 +244,14 @@ export function NotificationsPage() {
         events: chosen,
       });
       remember({ endpoint: sub.endpoint, id: created.id });
+      setProgress("4/4 — done; press Send test push to check delivery.");
       await reg.update();
       info.reload();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      setError(`${message}. If nothing happened, look at the guide above for this browser.`);
     } finally {
+      setProgress("");
       setBusy("");
     }
   }
@@ -238,6 +298,22 @@ export function NotificationsPage() {
     setError("");
     try {
       await api.pushTest(sub.id);
+      // Delivery is asynchronous: the push service may accept a moment
+      // later, and a visible confirmation belongs on the page.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise((r) => setTimeout(r, 600));
+        const fresh = await api.push();
+        const row = fresh.subscriptions.find((s) => s.id === sub.id);
+        if (row?.last_error) {
+          setError(`Push service rejected the message: ${row.last_error}`);
+          break;
+        }
+        if (row?.last_accepted_at && row.last_accepted_at >= Math.floor(Date.now() / 1000) - 60) {
+          setError("");
+          break;
+        }
+      }
+      info.reload();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -259,6 +335,22 @@ export function NotificationsPage() {
         )}
 
         <section>
+          <Text size="sm" c="dimmed" mb="sm" component="ol" style={{ paddingLeft: 20 }}>
+            {guide({
+              isSecure: window.isSecureContext,
+              hasServiceWorker: "serviceWorker" in navigator,
+              hasPushManager: "PushManager" in window,
+              permission,
+              standalone:
+                window.matchMedia?.("(display-mode: standalone)").matches ||
+                (navigator as { standalone?: boolean }).standalone === true,
+              userAgent: navigator.userAgent,
+            }).map((line) => (
+              <li key={line} style={{ marginBottom: 6 }}>
+                {line}
+              </li>
+            ))}
+          </Text>
           <Group justify="space-between" mb="xs">
             <Text fw={600}>This browser</Text>
             {thisBrowser ? (
@@ -281,7 +373,12 @@ export function NotificationsPage() {
               </Button>
             )}
           </Group>
-          <Stack gap={6}>
+          {progress && (
+            <Text size="sm" c="blue" mt="xs">
+              {progress}
+            </Text>
+          )}
+          <Stack gap={6} mt="xs">
             {capabilities.map((cap) => (
               <Group key={cap.name} gap="sm" wrap="nowrap">
                 <ThemeIcon variant="light" color={cap.ok ? "teal" : "gray"} size="sm">
