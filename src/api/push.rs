@@ -220,7 +220,9 @@ pub async fn post_test(
             rule: "test".into(),
             title: "llm-router: test notification".into(),
             body: "If you can read this, the channel works.".into(),
-            topic: format!("test-{id}"),
+            // web.push.apple.com rejects topics whose length % 4 == 1;
+            // topic_hash keeps 8 hex chars like every other sender.
+            topic: crate::push::rules::topic_hash(&format!("test|{id}")),
             url: "#/notifications".into(),
             urgency: crate::push::Urgency::Normal,
             ttl_secs: 300,
