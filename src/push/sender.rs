@@ -88,12 +88,6 @@ pub async fn send(
         Ok(token) => token,
         Err(e) => return SendOutcome::Error(e.0),
     };
-    // Debug only: the public part of the JWT the router really sends, not
-    // the one the Mac produced. Endpoint, keys and signature stay out.
-    eprintln!(
-        "[push-debug] {}",
-        authorization.split(", k=").next().unwrap_or("")
-    );
     let response = http
         .post(endpoint)
         .header("authorization", authorization)
