@@ -16,6 +16,7 @@ use driver::Driver;
 use drivers::deepseek::DeepSeekDriver;
 use drivers::kimi::KimiDriver;
 use drivers::local::{LocalEngineDriver, LocalKind};
+use drivers::mistral::MistralDriver;
 use drivers::openaicompat::OpenAiCompatDriver;
 use drivers::opencode::OpenCodeDriver;
 use drivers::openrouter::OpenRouterDriver;
@@ -118,6 +119,17 @@ impl ProviderRegistry {
                     })?,
                     http,
                 )),
+                DriverKind::Mistral => Arc::new(MistralDriver::new(
+                    &config.base_url,
+                    config.api_key.as_deref().ok_or_else(|| {
+                        ProviderBuildError(format!(
+                            "provider '{}' (mistral) has no api_key",
+                            config.provider_id
+                        ))
+                    })?,
+                    http,
+                )),
+
                 DriverKind::Deepseek => Arc::new(DeepSeekDriver::new(
                     &config.base_url,
                     config.api_key.as_deref().ok_or_else(|| {
@@ -301,6 +313,19 @@ mod tests {
         let mut without_key = config("nvidia", DriverKind::Nvidia);
         without_key.api_key = None;
         assert!(ProviderRegistry::build(&[without_key], HttpTimeouts::default()).is_err());
+    }
+
+    #[test]
+    fn mistral_driver_is_registered() {
+        let config = ProviderConfig {
+            provider_id: "mistral".into(),
+            driver: DriverKind::Mistral,
+            base_url: "http://127.0.0.1:9/v1".into(),
+            api_key: Some("k".into()),
+            static_models: Vec::new(),
+        };
+        let registry = ProviderRegistry::build(&[config], HttpTimeouts::default()).unwrap();
+        assert_eq!(registry.len(), 1);
     }
 
     #[test]

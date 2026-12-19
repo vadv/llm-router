@@ -10,3 +10,8 @@ providers:
     driver: "openrouter"
     base_url: "https://openrouter.ai/api/v1"
     api_key: "replace-with-your-openrouter-key"
+
+  - provider_id: "mistral"
+    driver: "mistral"
+    base_url: "https://api.mistral.ai/v1"
+    api_key: "replace-with-your-mistral-key"
