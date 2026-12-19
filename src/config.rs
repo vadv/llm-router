@@ -21,6 +21,7 @@ pub enum DriverKind {
     LlamaCpp,
     Strata,
     Deepseek,
+    Mistral,
 }
 
 impl DriverKind {
@@ -39,6 +40,7 @@ impl DriverKind {
             "llamacpp" => Self::LlamaCpp,
             "strata" => Self::Strata,
             "deepseek" => Self::Deepseek,
+            "mistral" => Self::Mistral,
             _ => return None,
         })
     }
@@ -732,6 +734,15 @@ client_keys:
         assert_eq!(c.retry.delay_before_retry(2), Duration::from_secs(8));
         assert_eq!(c.ban.model_ban, Duration::from_secs(3_600));
         assert_eq!(c.ban.rate_limit_ban, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn mistral_driver_is_accepted() {
+        let c = parse(&minimal_str(
+            "providers:\n  - provider_id: mistral\n    driver: mistral\n    base_url: https://api.mistral.ai/v1\n",
+        ))
+        .unwrap();
+        assert_eq!(c.providers[0].driver, DriverKind::Mistral);
     }
 
     #[test]

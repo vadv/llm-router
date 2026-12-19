@@ -5,6 +5,7 @@ pub mod deepseek;
 pub mod kimi;
 pub mod local;
 pub mod mimo;
+pub mod mistral;
 pub mod openai;
 pub mod openaicompat;
 pub mod opencode;

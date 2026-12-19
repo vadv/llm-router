@@ -143,10 +143,15 @@ impl ChatCompletionsTransport {
 
         if !response.status().is_success() {
             let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let body = bounded_body(response, BODY_LIMIT).await;
             return Err(TransportFailure::Http {
                 status,
-                retry_after: None,
+                retry_after,
                 body,
             });
         }
@@ -322,6 +327,7 @@ pub fn parse_openai_models(value: &Value) -> Result<Vec<DiscoveredModel>, String
                 .get("context_window")
                 .and_then(Value::as_u64)
                 .or_else(|| entry.get("context_length").and_then(Value::as_u64))
+                .or_else(|| entry.get("max_context_length").and_then(Value::as_u64))
                 .or_else(|| entry.pointer("/limit/context").and_then(Value::as_u64))
                 .or_else(|| {
                     entry
@@ -381,6 +387,18 @@ pub fn reported_input_modalities(entry: &Value) -> Option<Vec<String>> {
                 }
                 mods
             })
+        })
+        .or_else(|| {
+            entry
+                .pointer("/capabilities/vision")
+                .and_then(Value::as_bool)
+                .map(|vision| {
+                    let mut mods = vec!["text".to_owned()];
+                    if vision {
+                        mods.push("image".to_owned());
+                    }
+                    mods
+                })
         })
 }
 

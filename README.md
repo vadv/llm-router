@@ -70,6 +70,7 @@ Provider A                   Provider B
 | Провайдер | Значение `driver` в конфигурации |
 | --- | --- |
 | [DeepSeek](https://platform.deepseek.com/) | `deepseek` |
+| [Mistral AI](https://mistral.ai/) | `mistral` |
 | [Kimi](https://www.kimi.ai/) | `kimi` |
 | [Z.AI](https://z.ai/) | `zai` |
 | [Alibaba Cloud Model Studio](https://www.alibabacloud.com/en/product/modelstudio) | `alibaba` |
@@ -83,6 +84,8 @@ Provider A                   Provider B
 | [Strata](https://github.com/niko1221/strata) | `strata` |
 
 Драйвер преобразует параметры запроса и формат ответа под API провайдера. Баланс запрашивается, если провайдер предоставляет такой API. Для llama.cpp и Strata драйверы также ждут загрузку модели и запуск движка.
+
+Для Mistral `base_url` можно задать как `/v1` или `/openai/v1`: каталог и балансы читаются с нативного `/v1`, чат — с `/openai/v1`.
 
 ## Готовые сборки
 
